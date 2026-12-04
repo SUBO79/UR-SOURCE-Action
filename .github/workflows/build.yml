@@ -50,7 +50,7 @@ jobs:
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID || '-1004429951125' }}
-      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq' }}
+      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI' }}
       GMS_ASSETS_BASE_URL: ${{ secrets.GMS_ASSETS_BASE_URL }}
       INSTALL_MODS: ${{ inputs.install_mods }}
       INSTALL_TOOLBOX: ${{ inputs.install_toolbox }}
