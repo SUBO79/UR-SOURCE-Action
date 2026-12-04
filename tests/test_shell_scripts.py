@@ -99,12 +99,11 @@ class TestShellScriptsAndRepo(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, 'config.env'), 'r', encoding='utf-8') as f:
             cfg = f.read()
         self.assertIn('gdrive_folder_id=1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI', cfg)
-        self.assertIn('gdrive_root_subdir=USAGI', cfg)
         self.assertIn('telegram_channel_id=-1004429951125', cfg)
 
         with open(os.path.join(REPO_ROOT, 'uploadROM.sh'), 'r', encoding='utf-8') as f:
             up = f.read()
-        self.assertIn('${gdrive_subdir}/${uploaddir}/${polyxver}/${device_code}/', up)
+        self.assertIn('drive_target_path="${device_code}/"', up)
 
     def test_notify_gracefully_skips_without_secrets(self):
         env = dict(os.environ)
