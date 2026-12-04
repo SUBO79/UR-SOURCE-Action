@@ -31,7 +31,15 @@ else
     repack "Super image size: ${superSize}"
 fi
 
-repack "Packing super.img (${PACK_TYPE})"
+if [[ "$PACK_TYPE" != "EXT" && "$PACK_TYPE" != "EROFS" ]]; then
+    error "Unable to handle img type [$PACK_TYPE], exit."
+    exit 1
+fi
+
+ok_parts=()
+failed_parts=()
+
+repack "Packing partitions (${PACK_TYPE}) before super.img"
 for pname in ${super_list}; do
     if [[ -d "$work_dir/build/baserom/images/$pname" ]]; then
         thisSize=$(du -sb "$work_dir/build/baserom/images/${pname}" | awk '{print $1}')
@@ -49,47 +57,65 @@ for pname in ${super_list}; do
         fi
 
         thisSize=$(echo "$thisSize + $addSize" | bc)
+
+        if ! fix_out=$(python3 "$work_dir/bin/fix_selinux.py" \
+            "$work_dir/build/baserom/images/${pname}" \
+            "$work_dir/build/baserom/images/config/${pname}_fs_config" \
+            "$work_dir/build/baserom/images/config/${pname}_file_contexts" 2>&1); then
+            error "Patch fs_config & file_contexts cho [${pname}] thất bại!"
+            [[ -n "$fix_out" ]] && echo "$fix_out"
+            failed_parts+=("$pname")
+            continue
+        fi
+        fix_summary=$(printf '%s\n' "$fix_out" | grep "^\[INFO\] - Success:" | sed 's/^\[INFO\] - Success: //' | tail -n 1 || true)
+        patch "Patch fs_config & file_contexts [${pname}] thành công (${fix_summary:-OK})"
+
+        pack_ok=false
+        pack_err=""
         if [[ "$PACK_TYPE" == "EXT" ]]; then
-            python3 "$work_dir/bin/fix_selinux.py" \
-                "$work_dir/build/baserom/images/${pname}" \
-                "$work_dir/build/baserom/images/config/${pname}_fs_config" \
-                "$work_dir/build/baserom/images/config/${pname}_file_contexts" >/dev/null 2>&1
-            make_ext4fs -J -T "$(date +%s)" \
+            if pack_err=$(make_ext4fs -J -T "$(date +%s)" \
                 -S "$work_dir/build/baserom/images/config/${pname}_file_contexts" \
                 -l "$thisSize" \
                 -C "$work_dir/build/baserom/images/config/${pname}_fs_config" \
                 -L "${pname}" -a "${pname}" \
                 "$work_dir/build/baserom/images/${pname}.img" \
-                "$work_dir/build/baserom/images/${pname}" >/dev/null 2>&1 || {
-                error "Packing ${pname}.img failed"
-                exit 1
-            }
+                "$work_dir/build/baserom/images/${pname}" 2>&1); then
+                pack_ok=true
+            fi
         elif [[ "$PACK_TYPE" == "EROFS" ]]; then
-            python3 "$work_dir/bin/fix_selinux.py" \
-                "$work_dir/build/baserom/images/${pname}" \
-                "$work_dir/build/baserom/images/config/${pname}_fs_config" \
-                "$work_dir/build/baserom/images/config/${pname}_file_contexts" >/dev/null 2>&1
-            mkfs.erofs --quiet -zlz4hc,9 --mount-point "${pname}" \
+            if pack_err=$(mkfs.erofs --quiet -zlz4hc,9 --mount-point "${pname}" \
                 --fs-config-file="$work_dir/build/baserom/images/config/${pname}_fs_config" \
                 --file-contexts="$work_dir/build/baserom/images/config/${pname}_file_contexts" \
                 "$work_dir/build/baserom/images/${pname}.img" \
-                "$work_dir/build/baserom/images/${pname}" >/dev/null 2>&1 || {
-                error "Packing ${pname}.img failed"
-                exit 1
-            }
-        else
-            error "Unable to handle img type [$PACK_TYPE], exit."
-            exit 1
+                "$work_dir/build/baserom/images/${pname}" 2>&1); then
+                pack_ok=true
+            fi
         fi
 
-        if [[ -s "$work_dir/build/baserom/images/${pname}.img" ]]; then
-            repack "Packing [${pname}.img] success"
+        if [[ "$pack_ok" == true && -s "$work_dir/build/baserom/images/${pname}.img" ]]; then
+            repack "Packing [${pname}.img] thành công"
+            ok_parts+=("$pname")
         else
-            error "Packing [${pname}.img] produced empty/missing file!"
-            exit 1
+            error "Packing [${pname}.img] thất bại!"
+            [[ -n "$pack_err" ]] && echo "$pack_err"
+            failed_parts+=("$pname")
         fi
     fi
 done
+
+echo "================== Partition Pack Summary =================="
+repack "Repack partition xong: ${#ok_parts[@]} thành công, ${#failed_parts[@]} thất bại"
+if [[ ${#ok_parts[@]} -gt 0 ]]; then
+    info "Phân vùng pack thành công (${#ok_parts[@]}): ${ok_parts[*]}"
+fi
+if [[ ${#failed_parts[@]} -gt 0 ]]; then
+    error "Phân vùng pack thất bại (${#failed_parts[@]}): ${failed_parts[*]}"
+    echo "============================================================"
+    exit 1
+else
+    info "Phân vùng pack thất bại (0): không có"
+fi
+echo "============================================================"
 
 if [[ "$baserom_type" == "eu" ]]; then
     for pname in $super_list; do

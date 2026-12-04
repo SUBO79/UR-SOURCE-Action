@@ -105,6 +105,12 @@ class TestShellScriptsAndRepo(unittest.TestCase):
             up = f.read()
         self.assertIn('drive_target_path="${device_code}/"', up)
 
+        with open(os.path.join(REPO_ROOT, 'packROM.sh'), 'r', encoding='utf-8') as f:
+            pk = f.read()
+        self.assertIn('Patch fs_config & file_contexts', pk)
+        self.assertIn('Repack partition xong:', pk)
+        self.assertIn('Phân vùng pack thất bại', pk)
+
     def test_notify_gracefully_skips_without_secrets(self):
         env = dict(os.environ)
         env.pop('TELEGRAM_BOT_TOKEN', None)
