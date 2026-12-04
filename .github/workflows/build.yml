@@ -71,13 +71,13 @@ jobs:
       - name: Clean unused packages
         run: |
           docker rmi $(docker images -q) 2>/dev/null || true
-          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d || true
+          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php || true
           sudo apt-get -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell mysql* php* 2>/dev/null || true
           sudo apt-get -y autoremove --purge || true
           sudo apt-get clean || true
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python packages for notifications and Drive upload
         run: |
@@ -92,7 +92,7 @@ jobs:
           sudo timedatectl set-timezone Asia/Ho_Chi_Minh
 
       - name: Install OpenJDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'

@@ -89,6 +89,7 @@ class TestShellScriptsAndRepo(unittest.TestCase):
             self.assertIn(required_key, content)
         self.assertNotIn('port_url', content)
         self.assertNotIn('portROM.sh', content)
+        self.assertNotIn('/etc/apt/sources.list.d', content)
 
     def test_notify_gracefully_skips_without_secrets(self):
         env = dict(os.environ)
