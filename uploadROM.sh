@@ -105,12 +105,19 @@ repack "Build completed: $output_file"
 upload_gdrive=$(config_flag upload_gdrive)
 folder_id="${GDRIVE_FOLDER_ID:-$(config_flag gdrive_folder_id)}"
 [[ "$folder_id" == "false" ]] && folder_id=""
+gdrive_subdir="${GDRIVE_ROOT_SUBDIR:-$(config_flag gdrive_root_subdir)}"
+if [[ -z "$gdrive_subdir" || "$gdrive_subdir" == "false" ]]; then
+    gdrive_subdir="USAGI"
+fi
+gdrive_subdir="${gdrive_subdir#/}"
+gdrive_subdir="${gdrive_subdir%/}"
+drive_target_path="${gdrive_subdir}/${uploaddir}/${polyxver}/${device_code}/"
 
 if [[ "$upload_gdrive" == "true" && -s "$work_dir/token.pickle" && -n "$folder_id" ]]; then
-    upload "Uploading to Google Drive..."
+    upload "Uploading to Google Drive (${drive_target_path})..."
     python3 "$work_dir/upload_rom_api.py" "$output_file" \
         --folder_id "$folder_id" \
-        --path "${uploaddir}/${polyxver}/${device_code}/" \
+        --path "$drive_target_path" \
         --share \
         --link_out "$work_dir/bin/ddevice/gdrive_link.txt" || {
         error "Error uploading file to Google Drive"

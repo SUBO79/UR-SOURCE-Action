@@ -90,6 +90,20 @@ class TestShellScriptsAndRepo(unittest.TestCase):
         self.assertNotIn('port_url', content)
         self.assertNotIn('portROM.sh', content)
         self.assertNotIn('/etc/apt/sources.list.d', content)
+        self.assertNotIn('sudo -E', content)
+        self.assertIn('sudo env ', content)
+        self.assertIn('-1004429951125', content)
+        self.assertIn('1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq', content)
+
+        with open(os.path.join(REPO_ROOT, 'config.env'), 'r', encoding='utf-8') as f:
+            cfg = f.read()
+        self.assertIn('gdrive_folder_id=1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq', cfg)
+        self.assertIn('gdrive_root_subdir=USAGI', cfg)
+        self.assertIn('telegram_channel_id=-1004429951125', cfg)
+
+        with open(os.path.join(REPO_ROOT, 'uploadROM.sh'), 'r', encoding='utf-8') as f:
+            up = f.read()
+        self.assertIn('${gdrive_subdir}/${uploaddir}/${polyxver}/${device_code}/', up)
 
     def test_notify_gracefully_skips_without_secrets(self):
         env = dict(os.environ)

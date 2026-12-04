@@ -49,8 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID || '-1004429951125' }}
+      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq' }}
       GMS_ASSETS_BASE_URL: ${{ secrets.GMS_ASSETS_BASE_URL }}
       INSTALL_MODS: ${{ inputs.install_mods }}
       INSTALL_TOOLBOX: ${{ inputs.install_toolbox }}
@@ -116,7 +116,7 @@ jobs:
           set -e
           set -o pipefail
           echo "[STEP] Build ROM" | tee -a build_action.log
-          sudo -E bash build.sh "$INPUT_URL" "${{ github.repository }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" 2>&1 | tee -a build_action.log
+          sudo env PATH="$PATH" JAVA_HOME="$JAVA_HOME" GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_ENV="$GITHUB_ENV" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_RUN_ID="$GITHUB_RUN_ID" TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHANNEL_ID="$TELEGRAM_CHANNEL_ID" TELEGRAM_MSG_ID="$TELEGRAM_MSG_ID" TELEGRAM_BUILD_ID="$TELEGRAM_BUILD_ID" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" GMS_ASSETS_BASE_URL="$GMS_ASSETS_BASE_URL" INSTALL_MODS="$INSTALL_MODS" INSTALL_TOOLBOX="$INSTALL_TOOLBOX" INSTALL_GMS="$INSTALL_GMS" INSTALL_FONTS="$INSTALL_FONTS" UPLOAD_GDRIVE="$UPLOAD_GDRIVE" CUSTOM_SETTINGS="$CUSTOM_SETTINGS" bash build.sh "$INPUT_URL" "${{ github.repository }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" 2>&1 | tee -a build_action.log
 
       - name: Pack ROM
         run: |
@@ -124,14 +124,14 @@ jobs:
           set -o pipefail
           python3 notify.py pack "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
           echo "[STEP] Pack ROM" | tee -a build_action.log
-          sudo -E bash packROM.sh 2>&1 | tee -a build_action.log
+          sudo env PATH="$PATH" JAVA_HOME="$JAVA_HOME" INSTALL_MODS="$INSTALL_MODS" INSTALL_TOOLBOX="$INSTALL_TOOLBOX" bash packROM.sh 2>&1 | tee -a build_action.log
 
       - name: Set up Drive credentials (optional)
         run: |
           set -e
           set -o pipefail
           echo "[STEP] Set up Google Drive credentials" | tee -a build_action.log
-          sudo -E bash uploadROM.sh setup "${{ secrets.GH_TOKEN }}" "${{ secrets.GH_REPO }}" "${{ secrets.RCLONE_TOKEN_PATH }}" 2>&1 | tee -a build_action.log
+          sudo env PATH="$PATH" bash uploadROM.sh setup "${{ secrets.GH_TOKEN }}" "${{ secrets.GH_REPO }}" "${{ secrets.RCLONE_TOKEN_PATH }}" 2>&1 | tee -a build_action.log
 
       - name: Package and upload ROM
         run: |
@@ -139,7 +139,7 @@ jobs:
           set -o pipefail
           python3 notify.py upload "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
           echo "[STEP] Package and Upload ROM" | tee -a build_action.log
-          sudo -E bash uploadROM.sh 2>&1 | tee -a build_action.log
+          sudo env PATH="$PATH" JAVA_HOME="$JAVA_HOME" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" INSTALL_MODS="$INSTALL_MODS" INSTALL_TOOLBOX="$INSTALL_TOOLBOX" UPLOAD_GDRIVE="$UPLOAD_GDRIVE" bash uploadROM.sh 2>&1 | tee -a build_action.log
 
       - name: Send success notification
         if: success()

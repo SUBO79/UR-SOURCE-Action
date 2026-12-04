@@ -824,8 +824,13 @@ if __name__ == "__main__":
     if status == "start" and os.environ.get("GITHUB_ACTIONS") == "true":
         record_build_flags()
 
-    bot_token_arg = os.environ.get("TELEGRAM_BOT_TOKEN")
-    channel_id_arg = os.environ.get("TELEGRAM_CHANNEL_ID")
+    bot_token_arg = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    channel_id_arg = (os.environ.get("TELEGRAM_CHANNEL_ID") or "").strip()
+    if not channel_id_arg:
+        for line in read_file_if_exists("config.env").splitlines():
+            if line.startswith("telegram_channel_id="):
+                channel_id_arg = line.split("=", 1)[1].strip()
+                break
     msg_id_arg = os.environ.get("TELEGRAM_MSG_ID")
     build_id_arg = os.environ.get("TELEGRAM_BUILD_ID")
 
