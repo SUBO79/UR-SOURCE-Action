@@ -1,0 +1,20 @@
+{
+  "default_base_url": "https://github.com/lucnguyen06/HyperUR-BuildExt/releases/download/gms-assets-v1",
+  "files": [
+    {
+      "path": "bin/gms/product/app/Gmail/Gmail.apk",
+      "asset_name": "PrebuiltGmail.apk",
+      "size": 177659760
+    },
+    {
+      "path": "bin/gms/product/priv-app/Phonesky/Phonesky.apk",
+      "asset_name": "Phonesky.apk",
+      "size": 95765138
+    },
+    {
+      "path": "bin/gms/product/priv-app/Velvet/Velvet.apk",
+      "asset_name": "Velvet.apk",
+      "size": 353834924
+    }
+  ]
+}

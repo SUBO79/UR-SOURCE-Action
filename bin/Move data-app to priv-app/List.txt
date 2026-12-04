@@ -1,0 +1,4 @@
+MIUISoundRecorderTargetSdk30
+MIUIWeather
+MIUIGallery
+MIUIScreenRecorder

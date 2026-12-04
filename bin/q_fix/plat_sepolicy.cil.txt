@@ -1,0 +1,9 @@
+
+(type q_fix_exec)
+(roletype object_r q_fix_exec)
+
+(typeattributeset file_type (q_fix_exec))
+(typeattributeset exec_type (q_fix_exec))
+(typeattributeset system_file_type (q_fix_exec))
+
+(allow init q_fix_exec (file (read getattr map execute open execute_no_trans)))

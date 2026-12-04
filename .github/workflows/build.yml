@@ -1,0 +1,166 @@
+name: HyperUR Xiaomi ROM Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'URL of the Xiaomi / HyperOS / Xiaomi.eu ROM to build'
+        required: true
+      builder_name:
+        description: 'Builder name'
+        required: false
+        default: 'Usagi'
+      builder_id:
+        description: 'Telegram user ID (optional)'
+        required: false
+        default: ''
+      install_mods:
+        description: 'Apply UR-SOURCE custom mods (framework, SystemUI, Settings, App, fonts, props)'
+        required: false
+        type: boolean
+        default: true
+      install_toolbox:
+        description: 'Install Wukong Toolbox / FrameworkPatch hooks'
+        required: false
+        type: boolean
+        default: true
+      install_gms:
+        description: 'Install GMS on China ROMs'
+        required: false
+        type: boolean
+        default: true
+      install_fonts:
+        description: 'Apply Fonts Mod from bin/fonts'
+        required: false
+        type: boolean
+        default: true
+      upload_gdrive:
+        description: 'Upload built ROM to Google Drive (auto-skips if secrets not configured)'
+        required: false
+        type: boolean
+        default: true
+      custom_settings:
+        description: 'Optional setting.ini overrides (e.g. fonts_mod=0,clock_seconds=1)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+      GMS_ASSETS_BASE_URL: ${{ secrets.GMS_ASSETS_BASE_URL }}
+      INSTALL_MODS: ${{ inputs.install_mods }}
+      INSTALL_TOOLBOX: ${{ inputs.install_toolbox }}
+      INSTALL_GMS: ${{ inputs.install_gms }}
+      INSTALL_FONTS: ${{ inputs.install_fonts }}
+      UPLOAD_GDRIVE: ${{ inputs.upload_gdrive }}
+      CUSTOM_SETTINGS: ${{ inputs.custom_settings }}
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          swap-size-mb: 1024
+          root-reserve-mb: 512
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+
+      - name: Clean unused packages
+        run: |
+          docker rmi $(docker images -q) 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d || true
+          sudo apt-get -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell mysql* php* 2>/dev/null || true
+          sudo apt-get -y autoremove --purge || true
+          sudo apt-get clean || true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python packages for notifications and Drive upload
+        run: |
+          pip3 install --no-cache-dir requests google-api-python-client google-auth-httplib2 google-auth-oauthlib
+
+      - name: Send start notification
+        run: |
+          python3 notify.py start "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+
+      - name: Set timezone
+        run: |
+          sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+
+      - name: Install OpenJDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install build dependencies
+        run: |
+          set -e
+          set -o pipefail
+          echo "[STEP] Install tools" | tee -a build_action.log
+          sudo apt-get update 2>&1 | tee -a build_action.log
+          sudo apt-get install -y aria2 jq rclone python-is-python3 wget python3 openssl lz4 xz-utils python3-pip aapt busybox zip erofs-utils unzip p7zip-full zipalign zstd bc android-sdk-libsparse-utils xmlstarlet 2>&1 | tee -a build_action.log
+
+      - name: Grant executable permissions
+        run: |
+          chmod +x build.sh packROM.sh uploadROM.sh functions.sh bin/ddevice/*.sh bin/package/DISABLE_AVB/*.sh bin/*.sh bin/Linux/x86_64/* 2>/dev/null || true
+
+      - name: Build and mod ROM
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+        run: |
+          set -e
+          set -o pipefail
+          echo "[STEP] Build ROM" | tee -a build_action.log
+          sudo -E bash build.sh "$INPUT_URL" "${{ github.repository }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" 2>&1 | tee -a build_action.log
+
+      - name: Pack ROM
+        run: |
+          set -e
+          set -o pipefail
+          python3 notify.py pack "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          echo "[STEP] Pack ROM" | tee -a build_action.log
+          sudo -E bash packROM.sh 2>&1 | tee -a build_action.log
+
+      - name: Set up Drive credentials (optional)
+        run: |
+          set -e
+          set -o pipefail
+          echo "[STEP] Set up Google Drive credentials" | tee -a build_action.log
+          sudo -E bash uploadROM.sh setup "${{ secrets.GH_TOKEN }}" "${{ secrets.GH_REPO }}" "${{ secrets.RCLONE_TOKEN_PATH }}" 2>&1 | tee -a build_action.log
+
+      - name: Package and upload ROM
+        run: |
+          set -e
+          set -o pipefail
+          python3 notify.py upload "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          echo "[STEP] Package and Upload ROM" | tee -a build_action.log
+          sudo -E bash uploadROM.sh 2>&1 | tee -a build_action.log
+
+      - name: Send success notification
+        if: success()
+        env:
+          NOTIFY_WORKFLOW_CONCLUSION: success
+        run: |
+          python3 notify.py success "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+
+      - name: Send failure notification
+        if: failure()
+        env:
+          NOTIFY_WORKFLOW_CONCLUSION: failure
+          NOTIFY_ERROR_LOG: build_action.log
+        run: |
+          python3 notify.py fail "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+
+      - name: Send cancellation notification
+        if: cancelled()
+        env:
+          NOTIFY_WORKFLOW_CONCLUSION: cancelled
+          NOTIFY_ERROR_LOG: build_action.log
+          NOTIFY_ERROR_REASON: Workflow run was cancelled before completion.
+        run: |
+          python3 notify.py cancelled "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
