@@ -92,7 +92,7 @@ class TestShellScriptsAndRepo(unittest.TestCase):
         self.assertNotIn('/etc/apt/sources.list.d', content)
         self.assertNotIn('sudo -E', content)
         self.assertIn('sudo env ', content)
-        self.assertIn('sudo pip3 install --break-system-packages', content)
+        self.assertIn('sudo pip3 install --break-system-packages --ignore-installed', content)
         self.assertIn('-1004429951125', content)
         self.assertIn('1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI', content)
 

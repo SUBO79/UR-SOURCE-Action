@@ -81,7 +81,7 @@ jobs:
 
       - name: Set up Python packages for notifications and Drive upload
         run: |
-          sudo pip3 install --break-system-packages --no-cache-dir requests google-api-python-client google-auth-httplib2 google-auth-oauthlib
+          sudo pip3 install --break-system-packages --ignore-installed --no-cache-dir requests google-api-python-client google-auth-httplib2 google-auth-oauthlib
           sudo python3 -c "import requests, googleapiclient.discovery, google.auth.transport.requests; print('Python Drive/Telegram deps OK')"
 
       - name: Send start notification
