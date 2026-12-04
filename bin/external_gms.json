@@ -4,17 +4,17 @@
     {
       "path": "bin/gms/product/app/Gmail/Gmail.apk",
       "asset_name": "PrebuiltGmail.apk",
-      "size": 177659760
+      "min_size": 10485760
     },
     {
       "path": "bin/gms/product/priv-app/Phonesky/Phonesky.apk",
       "asset_name": "Phonesky.apk",
-      "size": 95765138
+      "min_size": 10485760
     },
     {
       "path": "bin/gms/product/priv-app/Velvet/Velvet.apk",
       "asset_name": "Velvet.apk",
-      "size": 353834924
+      "min_size": 10485760
     }
   ]
 }

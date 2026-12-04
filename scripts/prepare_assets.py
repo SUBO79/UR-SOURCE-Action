@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+import zipfile
 
 
 def _sha256_file(path: str) -> str:
@@ -107,37 +108,58 @@ def _download_file(url: str, dst: str) -> None:
     if os.path.exists(tmp_dst):
         os.remove(tmp_dst)
 
-    aria2c = shutil.which('aria2c')
-    if aria2c:
-        cmd = [
-            aria2c,
-            '--allow-overwrite=true',
-            '--auto-file-renaming=false',
-            '--max-tries=5',
-            '--retry-wait=5',
-            '-s8',
-            '-x8',
-            '-d', os.path.dirname(tmp_dst),
-            '-o', os.path.basename(tmp_dst),
-            url,
-        ]
-        res = subprocess.run(cmd, check=False)
-        if res.returncode == 0 and os.path.isfile(tmp_dst):
-            os.replace(tmp_dst, dst)
-            return
+    if not url.startswith('file://'):
+        aria2c = shutil.which('aria2c')
+        if aria2c:
+            cmd = [
+                aria2c,
+                '--allow-overwrite=true',
+                '--auto-file-renaming=false',
+                '--max-tries=5',
+                '--retry-wait=5',
+                '-s8',
+                '-x8',
+                '-d', os.path.dirname(tmp_dst),
+                '-o', os.path.basename(tmp_dst),
+                url,
+            ]
+            res = subprocess.run(cmd, check=False)
+            if res.returncode == 0 and os.path.isfile(tmp_dst):
+                os.replace(tmp_dst, dst)
+                return
 
-    curl = shutil.which('curl')
-    if curl:
-        res = subprocess.run(
-            [curl, '-fL', '--retry', '5', '--retry-delay', '5', '-o', tmp_dst, url],
-            check=False,
-        )
-        if res.returncode == 0 and os.path.isfile(tmp_dst):
-            os.replace(tmp_dst, dst)
-            return
+        curl = shutil.which('curl')
+        if curl:
+            res = subprocess.run(
+                [curl, '-fL', '--retry', '5', '--retry-delay', '5', '-o', tmp_dst, url],
+                check=False,
+            )
+            if res.returncode == 0 and os.path.isfile(tmp_dst):
+                os.replace(tmp_dst, dst)
+                return
 
     urllib.request.urlretrieve(url, tmp_dst)
     os.replace(tmp_dst, dst)
+
+
+def _is_valid_gms_apk(path: str, item: dict) -> tuple[bool, str]:
+    if not os.path.isfile(path):
+        return False, 'file missing'
+    actual_size = os.path.getsize(path)
+    min_size = int(item.get('min_size', 1024 * 1024))
+    if actual_size < min_size:
+        return False, f'size {actual_size} is smaller than min_size {min_size}'
+    strict_size = item.get('strict_size')
+    if strict_size is not None and actual_size != int(strict_size):
+        return False, f'expected strict_size {int(strict_size)}, got {actual_size}'
+    expected_sha = (item.get('sha256') or '').strip().lower()
+    if expected_sha:
+        actual_sha = _sha256_file(path).lower()
+        if actual_sha != expected_sha:
+            return False, f'sha256 mismatch (expected {expected_sha}, got {actual_sha})'
+    if not zipfile.is_zipfile(path):
+        return False, 'not a valid APK/ZIP archive'
+    return True, ''
 
 
 def fetch_gms(repo_root: str, base_url: str | None = None, region: str = 'China', force: bool = False) -> int:
@@ -166,9 +188,9 @@ def fetch_gms(repo_root: str, base_url: str | None = None, region: str = 'China'
     for item in cfg.get('files', []):
         rel = item['path']
         asset_name = item['asset_name']
-        expected_size = int(item.get('size', -1))
         dst = os.path.join(repo_root, *rel.split('/'))
-        if os.path.isfile(dst) and (expected_size <= 0 or os.path.getsize(dst) == expected_size):
+        valid_existing, _ = _is_valid_gms_apk(dst, item)
+        if valid_existing:
             print(f'[prepare_assets] GMS asset already present: {rel}')
             continue
         url = f'{resolved_base}/{asset_name}'
@@ -178,13 +200,13 @@ def fetch_gms(repo_root: str, base_url: str | None = None, region: str = 'China'
         except Exception as exc:
             print(f'[prepare_assets] ERROR downloading {url}: {exc}')
             return 1
-        actual_size = os.path.getsize(dst) if os.path.isfile(dst) else -1
-        if expected_size > 0 and actual_size != expected_size:
-            print(
-                f'[prepare_assets] ERROR size mismatch for {rel}: '
-                f'expected {expected_size}, got {actual_size}'
-            )
+        ok, reason = _is_valid_gms_apk(dst, item)
+        if not ok:
+            print(f'[prepare_assets] ERROR invalid downloaded file for {rel}: {reason}')
+            if os.path.lexists(dst):
+                os.remove(dst)
             return 1
+        actual_size = os.path.getsize(dst)
         print(f'[prepare_assets] Downloaded {rel} ({actual_size / (1024 * 1024):.1f} MB)')
     return 0
 

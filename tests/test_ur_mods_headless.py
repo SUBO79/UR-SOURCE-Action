@@ -155,6 +155,48 @@ class TestHeadlessUrMods(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(rom_dir, 'Source')))
             self.assertFalse(os.path.exists(os.path.join(rom_dir, 'APKEditor.jar')))
 
+    def test_fetch_gms_validates_zip_and_rejects_corrupt(self):
+        import json
+        import pathlib
+        import zipfile
+        from scripts import prepare_assets
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = os.path.join(td, 'src_assets')
+            repo_dir = os.path.join(td, 'repo')
+            os.makedirs(src_dir, exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, 'bin'), exist_ok=True)
+
+            valid_apk = os.path.join(src_dir, 'PrebuiltGmail.apk')
+            with zipfile.ZipFile(valid_apk, 'w') as zf:
+                zf.writestr('AndroidManifest.xml', b'A' * 4096)
+
+            cfg = {
+                'default_base_url': pathlib.Path(src_dir).as_uri(),
+                'files': [
+                    {
+                        'path': 'bin/gms/product/app/Gmail/Gmail.apk',
+                        'asset_name': 'PrebuiltGmail.apk',
+                        'min_size': 100,
+                    }
+                ],
+            }
+            with open(os.path.join(repo_dir, 'bin', 'external_gms.json'), 'w', encoding='utf-8') as f:
+                json.dump(cfg, f)
+
+            rc_ok = prepare_assets.fetch_gms(repo_dir, region='China')
+            self.assertEqual(rc_ok, 0)
+            dst_apk = os.path.join(repo_dir, 'bin', 'gms', 'product', 'app', 'Gmail', 'Gmail.apk')
+            self.assertTrue(os.path.isfile(dst_apk))
+
+            # Now replace source with corrupt non-ZIP bytes and remove dst to force re-download
+            os.remove(dst_apk)
+            with open(valid_apk, 'wb') as f:
+                f.write(b'<html>Not Found</html>' * 20)
+            rc_bad = prepare_assets.fetch_gms(repo_dir, region='China')
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(os.path.exists(dst_apk))
+
 
 if __name__ == '__main__':
     unittest.main()
