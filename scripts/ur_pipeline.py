@@ -206,9 +206,35 @@ def extract_rom_archive(
     payload_path = find_payload_in_dir(source_dir)
     if payload_path:
         strip_to_payload(source_dir)
+        # Cache super group/size metadata before deleting payload.bin to free ~8 GB
+        try:
+            info = get_super_info(payload_path)
+            if info:
+                cfg_dir = source_dir / "config"
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                parts_json = JsonEdit(str(cfg_dir / "parts_info"))
+                parts_data = parts_json.read()
+                parts_data["payload_super_info"] = {
+                    "name": info.get("name"),
+                    "physical_size": int(info.get("physical_size", DEFAULT_SUPER_SIZE)),
+                }
+                parts_json.write(parts_data)
+                print(
+                    f"[INFO] Cached payload super metadata: group={info.get('name')}, "
+                    f"size={info.get('physical_size')}",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[WARN] Could not cache payload super metadata: {exc}", flush=True)
+
         print(f"[INFO] Unpacking payload.bin: {payload_path}", flush=True)
         with open(payload_path, "rb") as pf:
             extract_partitions_from_payload(pf, [], str(source_dir), os.cpu_count() or 2)
+        try:
+            os.remove(payload_path)
+            print("[INFO] Deleted payload.bin after extraction to free disk space.", flush=True)
+        except OSError as exc:
+            print(f"[WARN] Could not delete payload.bin: {exc}", flush=True)
         print(f"[OK] payload.bin extracted in {time.time() - t0:.2f}s", flush=True)
         return source_dir
 
@@ -543,6 +569,7 @@ def repack_logical_partitions(
     compress_format: str = "lz4hc",
     compress_level: int = 9,
     repo_root: Path | None = None,
+    cleanup_source: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Repack every logical partition in Source/config/parts_info into output_dir."""
     source_path = Path(source_dir)
@@ -636,6 +663,9 @@ def repack_logical_partitions(
         size_mb = os.path.getsize(out_img) / (1024 * 1024)
         print(f"[OK] Packed {name}.img ({fs}, {size_mb:.1f} MiB)", flush=True)
         ok_parts.append(name)
+        if cleanup_source and os.path.isdir(part_dir):
+            shutil.rmtree(part_dir, ignore_errors=True)
+            print(f"[INFO] Freed unpacked folder Source/{name}/", flush=True)
 
     print("\n=== Partition Pack Summary ===", flush=True)
     print(f"Succeeded ({len(ok_parts)}): {', '.join(ok_parts) if ok_parts else 'none'}", flush=True)
@@ -742,8 +772,21 @@ def resolve_super_config(
     group_name = DEFAULT_SUPER_GROUP
     super_size = DEFAULT_SUPER_SIZE
 
+    parts_info_path = os.path.join(str(source_dir), "config", "parts_info")
+    cached_payload_info = None
+    if os.path.isfile(parts_info_path):
+        try:
+            cached_payload_info = JsonEdit(parts_info_path).read().get("payload_super_info")
+        except Exception:
+            cached_payload_info = None
+
     payload_path = find_payload_in_dir(source_dir)
-    if payload_path:
+    if isinstance(cached_payload_info, dict) and cached_payload_info.get("name"):
+        group_name = cached_payload_info["name"]
+        if cached_payload_info.get("physical_size"):
+            super_size = int(cached_payload_info["physical_size"])
+        print(f"[INFO] Cached payload super metadata: group={group_name}, size={super_size}", flush=True)
+    elif payload_path:
         try:
             info = get_super_info(payload_path)
             if info:
@@ -752,20 +795,18 @@ def resolve_super_config(
                 print(f"[INFO] payload.bin super metadata: group={group_name}, size={super_size}", flush=True)
         except Exception as exc:
             print(f"[WARN] Failed reading super info from payload.bin: {exc}", flush=True)
-    else:
-        parts_info_path = os.path.join(str(source_dir), "config", "parts_info")
-        if os.path.isfile(parts_info_path):
-            try:
-                data = JsonEdit(parts_info_path).read().get("super_info") or {}
-                for blk in data.get("block_devices", []):
-                    if isinstance(blk.get("size"), int):
-                        super_size = blk["size"]
-                for grp in data.get("group_table", []):
-                    gname = grp.get("name")
-                    if isinstance(gname, str) and gname != "default":
-                        group_name = gname
-            except Exception as exc:
-                print(f"[WARN] Failed reading super_info from parts_info: {exc}", flush=True)
+    elif os.path.isfile(parts_info_path):
+        try:
+            data = JsonEdit(parts_info_path).read().get("super_info") or {}
+            for blk in data.get("block_devices", []):
+                if isinstance(blk.get("size"), int):
+                    super_size = blk["size"]
+            for grp in data.get("group_table", []):
+                gname = grp.get("name")
+                if isinstance(gname, str) and gname != "default":
+                    group_name = gname
+        except Exception as exc:
+            print(f"[WARN] Failed reading super_info from parts_info: {exc}", flush=True)
 
     # Apply device-specific super size override
     codename = detect_device_codename(project_root, source_dir)

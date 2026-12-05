@@ -140,6 +140,30 @@ class TestUrPipeline(unittest.TestCase):
             self.assertIn(f"system_a:readonly:4096:{group}_a", cmd)
             self.assertIn(f"vendor_b:readonly:0:{group}_b", cmd)
 
+    def test_resolve_super_config_uses_cached_payload_metadata_after_payload_deleted(self) -> None:
+        from scripts.ur_pipeline import resolve_super_config
+        from src.core.utils import JsonEdit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            source = proj / "Source"
+            out_dir = proj / "Output"
+            (source / "config").mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            # Simulate payload.bin already deleted, with metadata cached in parts_info
+            JsonEdit(str(source / "config" / "parts_info")).write({
+                "payload_super_info": {
+                    "name": "qti_dynamic_partitions",
+                    "physical_size": 9663676416,
+                }
+            })
+            (out_dir / "system.img").write_bytes(b"\x00" * 4096)
+
+            group, size = resolve_super_config(proj, source, ["system"], out_dir)
+            self.assertEqual(group, "qti_dynamic_partitions")
+            self.assertEqual(size, 9663676416)
+
     def test_prepare_flashable_dir_removes_recovery_and_source_and_copies_flash_files(self) -> None:
         from scripts.ur_pipeline import prepare_flashable_dir
 

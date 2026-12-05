@@ -94,6 +94,7 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertNotIn("/etc/apt/sources.list.d", workflow)
         self.assertIn("sudo env", workflow)
         self.assertIn("actions/checkout@v5", workflow)
+        self.assertIn("easimon/maximize-build-space@master", workflow)
         self.assertIn("--break-system-packages", workflow)
         for line in workflow.splitlines():
             if line.lstrip().startswith("if:"):
