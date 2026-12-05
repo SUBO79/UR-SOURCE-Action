@@ -1,1 +1,0 @@
-/system/system/bin/q_fix u:object_r:q_fix_exec:s0

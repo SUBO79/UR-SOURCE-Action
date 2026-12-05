@@ -1,16 +1,7 @@
-# Technical Plan: UR-SOURCE-Action
+# Technical Plan: UR-SOURCE-Action (Pure Stock Baseline)
 
-## Architecture
-- `ur_mods/engine.py`: Headless extraction of `UR-SOURCE/src/tkui/tool.py` lines `7088..18892` and `20960..21130` with a pure-Python headless header (`_HeadlessLang`, `_HeadlessWin`, `_HeadlessProjectManager`, `_HeadlessSettings`, `configure_runtime`), zero `tkinter` or Windows-only imports.
-- `scripts/prepare_assets.py`:
-  - `--hydrate-app`: hardlinks (or copies) deduplicated files from `bin/App/_store` into `bin/App/{OS2_15,OS3_15,OS3_16}` per `bin/App/manifest.json`.
-  - `--fetch-gms`: downloads external large GMS APKs per `bin/external_gms.json` (`GMS_ASSETS_BASE_URL` override supported).
-  - `--cleanup-app`: removes materialized `bin/App/OS*` trees.
-- `scripts/run_ur_mods.py`:
-  - Maps `INSTALL_MODS`, `INSTALL_TOOLBOX`, `INSTALL_GMS`, `INSTALL_FONTS`, `CUSTOM_SETTINGS` and ROM region (`China` vs non-`China` GMS safety gate) onto `settings`.
-  - Runs the full UR-SOURCE mod sequence (`_write_ur_info_rom`, Framework JARs, SystemUI, Settings, PowerKeeper, Provision, Debloat/Move/GMS/Lang/QFix/AddApk/Media/FontsMod/1Hz/RealFPS/AdvancedTexture/NFC/SecurityTheme/MEMC/Prop/DecryptRom).
-  - Removes temporary staging files/folders from `build/baserom/images` before `packROM.sh`.
-- Shell Pipeline:
-  - `build.sh`, `packROM.sh`, `uploadROM.sh`, `functions.sh`, `bin/ddevice/{getROM,fetchINFO,genInstall}.sh`, `bin/package/DISABLE_AVB/DISABLEavb.sh`, `notify.py`, `upload_rom_api.py`.
-- Workflow:
-  - `.github/workflows/build.yml` (`workflow_dispatch` with `input_url`, `builder_name`, `builder_id`, `install_mods`, `install_toolbox`, `install_gms`, `install_fonts`, `upload_gdrive`, `custom_settings`).
+1. **Cleanup**: Remove `ur_mods/`, `scripts/run_ur_mods.py`, `scripts/prepare_assets.py`, `packROM.sh`, all `bin/` patch/mod folders, and `nothingsvn` repack helpers while preserving `bin/ddevice/getROM.sh`, `functions.sh`, `notify.py`, `upload_rom_api.py`, `Version`, and `.specify/`.
+2. **Engine Import**: Copy `UR-SOURCE/src/core/*.py`, `UR-SOURCE/bin/Linux/x86_64/`, `UR-SOURCE/bin/vbmeta/` (excluding `magiskboot.exe` / `__pycache__`), `UR-SOURCE/bin/flash/`, and `UR-SOURCE/bin/context_rules.json`. Patch `prog_path` in `src/core/utils.py` to resolve relative to `__file__`.
+3. **Headless Pipeline**: Implement `scripts/ur_pipeline.py` reproducing UR-SOURCE's 7 stages cleanly without `tkinter`.
+4. **Orchestration & CI**: Update `config.env`, `build.sh`, `uploadROM.sh`, `.github/workflows/build.yml`, `.gitignore`, and `README.md`.
+5. **Verification**: Replace mod tests with `tests/test_ur_pipeline.py` and updated `tests/test_shell_scripts.py`, normalize LF endings, and run full `unittest` suite.

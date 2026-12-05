@@ -1,167 +1,89 @@
-name: HyperUR Xiaomi ROM Build
+name: Build HyperUR ROM (Pure Stock)
 
 on:
   workflow_dispatch:
     inputs:
       input_url:
-        description: 'URL of the Xiaomi / HyperOS / Xiaomi.eu ROM to build'
+        description: 'ROM download URL (Xiaomi official / SourceForge)'
         required: true
+        type: string
       builder_name:
-        description: 'Builder name'
+        description: 'Builder display name (optional)'
         required: false
-        default: 'Usagi'
+        default: 'GitHub Actions'
+        type: string
       builder_id:
-        description: 'Telegram user ID (optional)'
+        description: 'Builder ID (optional)'
         required: false
         default: ''
-      install_mods:
-        description: 'Apply UR-SOURCE custom mods (framework, SystemUI, Settings, App, fonts, props)'
-        required: false
-        type: boolean
-        default: true
-      install_toolbox:
-        description: 'Install Wukong Toolbox / FrameworkPatch hooks'
-        required: false
-        type: boolean
-        default: true
-      install_gms:
-        description: 'Install GMS on China ROMs'
-        required: false
-        type: boolean
-        default: true
-      install_fonts:
-        description: 'Apply Fonts Mod from bin/fonts'
-        required: false
-        type: boolean
-        default: true
+        type: string
       upload_gdrive:
-        description: 'Upload built ROM to Google Drive (auto-skips if secrets not configured)'
+        description: 'Upload final ROM ZIP to Google Drive'
         required: false
-        type: boolean
         default: true
-      custom_settings:
-        description: 'Optional setting.ini overrides (e.g. fonts_mod=0,clock_seconds=1)'
-        required: false
-        default: ''
+        type: boolean
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID || '-1004429951125' }}
-      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI' }}
-      GMS_ASSETS_BASE_URL: ${{ secrets.GMS_ASSETS_BASE_URL }}
-      INSTALL_MODS: ${{ inputs.install_mods }}
-      INSTALL_TOOLBOX: ${{ inputs.install_toolbox }}
-      INSTALL_GMS: ${{ inputs.install_gms }}
-      INSTALL_FONTS: ${{ inputs.install_fonts }}
-      UPLOAD_GDRIVE: ${{ inputs.upload_gdrive }}
-      CUSTOM_SETTINGS: ${{ inputs.custom_settings }}
     steps:
-      - name: Maximize build space
-        uses: easimon/maximize-build-space@master
-        with:
-          swap-size-mb: 1024
-          root-reserve-mb: 512
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-
-      - name: Clean unused packages
+      - name: Free Disk Space
         run: |
-          docker rmi $(docker images -q) 2>/dev/null || true
-          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php || true
-          sudo apt-get -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell mysql* php* 2>/dev/null || true
-          sudo apt-get -y autoremove --purge || true
-          sudo apt-get clean || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
 
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v5
 
-      - name: Set up Python packages for notifications and Drive upload
+      - name: Install Dependencies
         run: |
-          sudo pip3 install --break-system-packages --ignore-installed --no-cache-dir requests google-api-python-client google-auth-httplib2 google-auth-oauthlib
-          sudo python3 -c "import requests, googleapiclient.discovery, google.auth.transport.requests; print('Python Drive/Telegram deps OK')"
+          sudo apt-get update -y
+          sudo apt-get install -y aria2 zip unzip openssl bc curl python3 python3-pip
+          sudo pip3 install --break-system-packages --ignore-installed --no-cache-dir \
+            requests protobuf zstandard lz4 \
+            google-api-python-client google-auth-httplib2 google-auth-oauthlib
+          chmod +x build.sh uploadROM.sh functions.sh bin/ddevice/getROM.sh bin/Linux/x86_64/* scripts/ur_pipeline.py
 
-      - name: Send start notification
+      - name: Configure Build Options
         run: |
-          python3 notify.py start "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          sed -i "s/^upload_gdrive=.*/upload_gdrive=${{ inputs.upload_gdrive }}/" config.env
+          cat config.env
 
-      - name: Set timezone
+      - name: Setup Google Drive Token
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_REPO: ${{ secrets.GH_REPO }}
+          RCLONE_TOKEN_PATH: ${{ secrets.RCLONE_TOKEN_PATH }}
         run: |
-          sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+          bash uploadROM.sh setup "$GH_TOKEN" "$GH_REPO" "$RCLONE_TOKEN_PATH"
 
-      - name: Install OpenJDK 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Install build dependencies
+      - name: Notify Build Start (Telegram)
+        if: ${{ secrets.TELEGRAM_BOT_TOKEN != '' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BUILDER_NAME: ${{ inputs.builder_name }}
+          BUILDER_ID: ${{ inputs.builder_id }}
         run: |
-          set -e
-          set -o pipefail
-          echo "[STEP] Install tools" | tee -a build_action.log
-          sudo apt-get update 2>&1 | tee -a build_action.log
-          sudo apt-get install -y aria2 jq rclone python-is-python3 wget python3 openssl lz4 xz-utils python3-pip aapt busybox zip erofs-utils unzip p7zip-full zipalign zstd bc android-sdk-libsparse-utils xmlstarlet 2>&1 | tee -a build_action.log
+          python3 notify.py start || true
 
-      - name: Grant executable permissions
-        run: |
-          chmod +x build.sh packROM.sh uploadROM.sh functions.sh bin/ddevice/*.sh bin/package/DISABLE_AVB/*.sh bin/*.sh bin/Linux/x86_64/* 2>/dev/null || true
-
-      - name: Build and mod ROM
+      - name: Download, Unpack, Disable VBMeta & Repack Super (Pure UR-SOURCE)
         env:
           INPUT_URL: ${{ inputs.input_url }}
         run: |
-          set -e
-          set -o pipefail
-          echo "[STEP] Build ROM" | tee -a build_action.log
-          sudo env PATH="$PATH" JAVA_HOME="$JAVA_HOME" GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_ENV="$GITHUB_ENV" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_RUN_ID="$GITHUB_RUN_ID" TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHANNEL_ID="$TELEGRAM_CHANNEL_ID" TELEGRAM_MSG_ID="$TELEGRAM_MSG_ID" TELEGRAM_BUILD_ID="$TELEGRAM_BUILD_ID" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" GMS_ASSETS_BASE_URL="$GMS_ASSETS_BASE_URL" INSTALL_MODS="$INSTALL_MODS" INSTALL_TOOLBOX="$INSTALL_TOOLBOX" INSTALL_GMS="$INSTALL_GMS" INSTALL_FONTS="$INSTALL_FONTS" UPLOAD_GDRIVE="$UPLOAD_GDRIVE" CUSTOM_SETTINGS="$CUSTOM_SETTINGS" bash build.sh "$INPUT_URL" "${{ github.repository }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" 2>&1 | tee -a build_action.log
+          sudo env PATH="$PATH" bash build.sh "$INPUT_URL"
 
-      - name: Pack ROM
-        run: |
-          set -e
-          set -o pipefail
-          python3 notify.py pack "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
-          echo "[STEP] Pack ROM" | tee -a build_action.log
-          sudo env PATH="$PATH" JAVA_HOME="$JAVA_HOME" INSTALL_MODS="$INSTALL_MODS" INSTALL_TOOLBOX="$INSTALL_TOOLBOX" bash packROM.sh 2>&1 | tee -a build_action.log
-
-      - name: Set up Drive credentials (optional)
-        run: |
-          set -e
-          set -o pipefail
-          echo "[STEP] Set up Google Drive credentials" | tee -a build_action.log
-          sudo env PATH="$PATH" bash uploadROM.sh setup "${{ secrets.GH_TOKEN }}" "${{ secrets.GH_REPO }}" "${{ secrets.RCLONE_TOKEN_PATH }}" 2>&1 | tee -a build_action.log
-
-      - name: Package and upload ROM
-        run: |
-          set -e
-          set -o pipefail
-          python3 notify.py upload "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
-          echo "[STEP] Package and Upload ROM" | tee -a build_action.log
-          sudo env PATH="$PATH" JAVA_HOME="$JAVA_HOME" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" INSTALL_MODS="$INSTALL_MODS" INSTALL_TOOLBOX="$INSTALL_TOOLBOX" UPLOAD_GDRIVE="$UPLOAD_GDRIVE" bash uploadROM.sh 2>&1 | tee -a build_action.log
-
-      - name: Send success notification
-        if: success()
+      - name: Package Flashable ZIP & Upload to Google Drive
         env:
-          NOTIFY_WORKFLOW_CONCLUSION: success
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: |
-          python3 notify.py success "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          sudo env PATH="$PATH" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" bash uploadROM.sh
 
-      - name: Send failure notification
-        if: failure()
+      - name: Notify Build Finish (Telegram)
+        if: ${{ always() && secrets.TELEGRAM_BOT_TOKEN != '' }}
         env:
-          NOTIFY_WORKFLOW_CONCLUSION: failure
-          NOTIFY_ERROR_LOG: build_action.log
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BUILDER_NAME: ${{ inputs.builder_name }}
+          BUILDER_ID: ${{ inputs.builder_id }}
+          BUILD_STATUS: ${{ job.status }}
         run: |
-          python3 notify.py fail "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
-
-      - name: Send cancellation notification
-        if: cancelled()
-        env:
-          NOTIFY_WORKFLOW_CONCLUSION: cancelled
-          NOTIFY_ERROR_LOG: build_action.log
-          NOTIFY_ERROR_REASON: Workflow run was cancelled before completion.
-        run: |
-          python3 notify.py cancelled "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          python3 notify.py finish || true

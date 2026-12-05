@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Static & CI safety checks for UR-SOURCE-Action."""
+"""Repository integrity, shell syntax, LF line ending, and workflow checks."""
+
 from __future__ import annotations
 
 import os
@@ -7,128 +8,103 @@ import py_compile
 import shutil
 import subprocess
 import unittest
+from pathlib import Path
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MAX_GIT_FILE_BYTES = 99 * 1024 * 1024
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MAX_FILE_BYTES = 99 * 1024 * 1024  # 99 MiB
 
 
-class TestShellScriptsAndRepo(unittest.TestCase):
-    def test_no_file_exceeds_github_limit(self):
-        oversize = []
-        skip_dirs = {'.git', '__pycache__', 'build', 'out'}
-        for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
-            for fname in files:
-                p = os.path.join(root, fname)
-                sz = os.path.getsize(p)
-                if sz >= MAX_GIT_FILE_BYTES:
-                    oversize.append((sz, os.path.relpath(p, REPO_ROOT)))
-        self.assertEqual(oversize, [], msg=f'Files >= 99MB found: {oversize}')
+def _find_bash() -> str | None:
+    for candidate in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("bash")
 
-    def test_shell_scripts_have_lf_line_endings(self):
-        crlf_files = []
-        for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in {'.git', '.specify'}]
-            for fname in files:
-                if fname.endswith('.sh'):
-                    p = os.path.join(root, fname)
-                    with open(p, 'rb') as f:
-                        if b'\r\n' in f.read():
-                            crlf_files.append(os.path.relpath(p, REPO_ROOT))
-        self.assertEqual(crlf_files, [], msg=f'CRLF found in shell scripts: {crlf_files}')
 
-    def test_bash_syntax_if_available(self):
-        git_bash = r'C:\Program Files\Git\bin\bash.exe'
-        bash = git_bash if os.path.isfile(git_bash) else shutil.which('bash')
-        if not bash:
-            self.skipTest('bash not available on host')
-        sh_files = []
-        for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in {'.git', '.specify'}]
-            for fname in files:
-                if fname.endswith('.sh'):
-                    sh_files.append(os.path.join(root, fname))
-        self.assertTrue(sh_files)
-        for p in sh_files:
-            res = subprocess.run([bash, '-n', p], capture_output=True)
-            out = (res.stdout + res.stderr).decode('utf-8', errors='replace').replace('\x00', '')
-            if 'E_ACCESSDENIED' in out or 'no installed distributions' in out:
-                self.skipTest('Windows WSL bash stub unavailable')
-            self.assertEqual(res.returncode, 0, msg=f'bash -n failed for {p}: {out}')
+class TestRepoAndShellScripts(unittest.TestCase):
+    def test_no_files_exceed_github_limit(self) -> None:
+        oversized = []
+        for path in REPO_ROOT.rglob("*"):
+            if ".git" in path.parts or not path.is_file():
+                continue
+            size = path.stat().st_size
+            if size >= MAX_FILE_BYTES:
+                oversized.append((str(path.relative_to(REPO_ROOT)), size))
+        self.assertEqual(oversized, [], f"Files >= 99 MiB found: {oversized}")
 
-    def test_python_files_compile(self):
-        targets = [
-            os.path.join(REPO_ROOT, 'ur_mods', '__init__.py'),
-            os.path.join(REPO_ROOT, 'ur_mods', 'engine.py'),
-            os.path.join(REPO_ROOT, 'scripts', 'prepare_assets.py'),
-            os.path.join(REPO_ROOT, 'scripts', 'run_ur_mods.py'),
-            os.path.join(REPO_ROOT, 'notify.py'),
-            os.path.join(REPO_ROOT, 'upload_rom_api.py'),
+    def test_no_leftover_patch_or_mod_paths(self) -> None:
+        forbidden = [
+            "ur_mods",
+            "scripts/run_ur_mods.py",
+            "scripts/prepare_assets.py",
+            "packROM.sh",
+            "bin/App",
+            "bin/gms",
+            "bin/fonts",
+            "bin/media",
+            "bin/overlay_language",
+            "bin/wukong_toolbox",
+            "bin/debloat",
+            "bin/apktool",
+            "bin/redivision",
+            "bin/script2flash",
         ]
-        for p in targets:
-            py_compile.compile(p, doraise=True)
+        present = [rel for rel in forbidden if (REPO_ROOT / rel).exists()]
+        self.assertEqual(present, [], f"Forbidden patch/legacy paths still present: {present}")
 
-    def test_workflow_yml_structure(self):
-        yml_path = os.path.join(REPO_ROOT, '.github', 'workflows', 'build.yml')
-        self.assertTrue(os.path.isfile(yml_path))
-        with open(yml_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-        for required_key in (
-            'workflow_dispatch:',
-            'input_url:',
-            'install_mods:',
-            'install_toolbox:',
-            'install_gms:',
-            'install_fonts:',
-            'upload_gdrive:',
-            'custom_settings:',
-            'build.sh',
-            'packROM.sh',
-            'uploadROM.sh',
-        ):
-            self.assertIn(required_key, content)
-        self.assertNotIn('port_url', content)
-        self.assertNotIn('portROM.sh', content)
-        self.assertNotIn('/etc/apt/sources.list.d', content)
-        self.assertNotIn('sudo -E', content)
-        self.assertIn('sudo env ', content)
-        self.assertIn('sudo pip3 install --break-system-packages --ignore-installed', content)
-        self.assertIn('-1004429951125', content)
-        self.assertIn('1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI', content)
+    def test_text_scripts_have_lf_line_endings(self) -> None:
+        crlf_files = []
+        for ext in ("*.sh", "*.py", "*.yml", "*.env"):
+            for path in REPO_ROOT.rglob(ext):
+                if ".git" in path.parts or "__pycache__" in path.parts:
+                    continue
+                data = path.read_bytes()
+                if b"\r\n" in data:
+                    crlf_files.append(str(path.relative_to(REPO_ROOT)))
+        self.assertEqual(crlf_files, [], f"CRLF found in: {crlf_files}")
 
-        with open(os.path.join(REPO_ROOT, 'config.env'), 'r', encoding='utf-8') as f:
-            cfg = f.read()
-        self.assertIn('gdrive_folder_id=1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI', cfg)
-        self.assertIn('telegram_channel_id=-1004429951125', cfg)
+    def test_bash_syntax_check(self) -> None:
+        bash = _find_bash()
+        self.assertIsNotNone(bash, "bash executable not found")
+        sh_files = [p for p in REPO_ROOT.rglob("*.sh") if ".git" not in p.parts]
+        self.assertTrue(sh_files, "Expected at least one .sh file")
+        for sh in sh_files:
+            proc = subprocess.run([bash, "-n", str(sh)], capture_output=True, text=True)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"bash -n failed for {sh.relative_to(REPO_ROOT)}:\n{proc.stderr}",
+            )
 
-        with open(os.path.join(REPO_ROOT, 'uploadROM.sh'), 'r', encoding='utf-8') as f:
-            up = f.read()
-        self.assertIn('drive_target_path="${device_code}/"', up)
+    def test_python_files_compile(self) -> None:
+        py_files = [
+            p for p in REPO_ROOT.rglob("*.py")
+            if ".git" not in p.parts and "__pycache__" not in p.parts
+        ]
+        self.assertTrue(py_files)
+        for pyf in py_files:
+            py_compile.compile(str(pyf), doraise=True)
 
-        with open(os.path.join(REPO_ROOT, 'packROM.sh'), 'r', encoding='utf-8') as f:
-            pk = f.read()
-        self.assertIn('Patch fs_config & file_contexts', pk)
-        self.assertIn('Repack partition xong:', pk)
-        self.assertIn('Phân vùng pack thất bại', pk)
+    def test_workflow_and_config_sanity(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertNotIn("sudo -E", workflow)
+        self.assertNotIn("/etc/apt/sources.list.d", workflow)
+        self.assertIn("sudo env", workflow)
+        self.assertIn("actions/checkout@v5", workflow)
+        self.assertIn("--break-system-packages", workflow)
 
-    def test_notify_gracefully_skips_without_secrets(self):
-        env = dict(os.environ)
-        env.pop('TELEGRAM_BOT_TOKEN', None)
-        env.pop('TELEGRAM_CHANNEL_ID', None)
-        res = subprocess.run(
-            ['python', os.path.join(REPO_ROOT, 'notify.py'), 'start', 'owner/repo', 'https://example.com/rom.zip'],
-            cwd=REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
-        # Clean up any temp txt written by notify.py
-        for fn in ('telegram_build_id.txt',):
-            fp = os.path.join(REPO_ROOT, 'bin', 'ddevice', fn)
-            if os.path.exists(fp):
-                os.remove(fp)
+        cfg = (REPO_ROOT / "config.env").read_text(encoding="utf-8")
+        self.assertIn("gdrive_folder_id=1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI", cfg)
+        self.assertIn("telegram_channel_id=-1004429951125", cfg)
+
+        upload_sh = (REPO_ROOT / "uploadROM.sh").read_text(encoding="utf-8")
+        self.assertIn('build_type="PureStock"', upload_sh)
+        self.assertIn('drive_target_path="${device_code}/"', upload_sh)
+        self.assertIn("HyperUR/super.img", upload_sh)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

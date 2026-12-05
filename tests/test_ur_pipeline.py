@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Unit tests for the headless pure-UR-SOURCE pipeline (scripts/ur_pipeline.py)."""
+
+from __future__ import annotations
+
+import builtins
+import importlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+class TestUrPipeline(unittest.TestCase):
+    def test_headless_import_without_tkinter(self) -> None:
+        real_import = builtins.__import__
+
+        def blocking_import(name, *args, **kwargs):
+            if name == "tkinter" or name.startswith("tkinter."):
+                raise ModuleNotFoundError("No module named 'tkinter'")
+            return real_import(name, *args, **kwargs)
+
+        builtins.__import__ = blocking_import
+        try:
+            mod = importlib.import_module("scripts.ur_pipeline")
+            importlib.reload(mod)
+            self.assertTrue(hasattr(mod, "run_pipeline"))
+            self.assertTrue(hasattr(mod, "build_lpmake_command"))
+        finally:
+            builtins.__import__ = real_import
+
+    def test_write_ur_info_rom_writes_four_lines_to_project_root(self) -> None:
+        from scripts.ur_pipeline import write_ur_info_rom
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            source = proj / "Source"
+            odm_prop = source / "odm" / "etc" / "build.prop"
+            sys_prop = source / "system" / "system" / "build.prop"
+            odm_prop.parent.mkdir(parents=True, exist_ok=True)
+            sys_prop.parent.mkdir(parents=True, exist_ok=True)
+
+            odm_prop.write_text(
+                "\n".join([
+                    "ro.product.odm.brand=Xiaomi",
+                    "ro.product.odm.device=fuxi",
+                    "ro.product.odm.model=2211133C",
+                    "ro.product.odm.marketname=Xiaomi 13",
+                    "ro.mi.os.version.incremental=OS3.0.310.0.WMCCNXM",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sys_prop.write_text(
+                "ro.system.build.version.release=16\n",
+                encoding="utf-8",
+            )
+
+            ok, meta = write_ur_info_rom(source)
+            self.assertTrue(ok)
+            self.assertEqual(meta["device"], "fuxi")
+
+            fw_file = proj / "HyperUR_firmware.txt"
+            self.assertTrue(fw_file.is_file())
+            lines = fw_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    "Codename=fuxi",
+                    "Device name=Xiaomi 13",
+                    "MI version=OS3.0.310.0.WMCCNXM",
+                    "Android release=16",
+                ],
+            )
+
+    def test_consolidate_to_images_keeps_payload_and_logical_partitions(self) -> None:
+        from scripts.ur_pipeline import consolidate_to_images
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            source = proj / "Source"
+            source.mkdir(parents=True, exist_ok=True)
+
+            keep_files = ["payload.bin", "system.img", "vendor.img", "product.img", "mi_ext.img", "odm.img"]
+            move_files = ["boot.img", "vbmeta.img", "vbmeta_system.img", "dtbo.img", "recovery.img"]
+            for fname in keep_files + move_files:
+                (source / fname).write_bytes(b"test")
+
+            moved = consolidate_to_images(source)
+            self.assertEqual(moved, len(move_files))
+
+            images_dir = proj / "images"
+            for fname in move_files:
+                self.assertTrue((images_dir / fname).is_file(), f"Expected {fname} in images/")
+                self.assertFalse((source / fname).exists(), f"{fname} should be moved out of Source/")
+            for fname in keep_files:
+                self.assertTrue((source / fname).is_file(), f"{fname} should remain in Source/")
+                self.assertFalse((images_dir / fname).exists(), f"{fname} should not be in images/")
+
+    def test_build_lpmake_command_and_device_overrides(self) -> None:
+        from scripts.ur_pipeline import (
+            DEVICE_SUPER_SIZE_OVERRIDES,
+            build_lpmake_command,
+            resolve_super_config,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            source = proj / "Source"
+            out_dir = proj / "Output"
+            source.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            (proj / "HyperUR_firmware.txt").write_text("Codename=houji\n", encoding="utf-8")
+            (out_dir / "system.img").write_bytes(b"\x00" * 4096)
+            (out_dir / "vendor.img").write_bytes(b"\x00" * 8192)
+
+            group, size = resolve_super_config(proj, source, ["system", "vendor"], out_dir)
+            self.assertEqual(size, DEVICE_SUPER_SIZE_OVERRIDES["houji"])
+
+            cmd = build_lpmake_command(
+                part_list=["system", "vendor"],
+                input_dir=out_dir,
+                output_dir=out_dir,
+                group_name=group,
+                super_size=size,
+                super_type=2,
+                sparse=True,
+            )
+            self.assertEqual(cmd[0], "lpmake")
+            self.assertIn("--virtual-ab", cmd)
+            self.assertIn("--sparse", cmd)
+            self.assertIn(f"super:{size}", cmd)
+            self.assertIn(f"{group}_a:{size}", cmd)
+            self.assertIn(f"{group}_b:{size}", cmd)
+            self.assertIn(f"system_a:readonly:4096:{group}_a", cmd)
+            self.assertIn(f"vendor_b:readonly:0:{group}_b", cmd)
+
+    def test_prepare_flashable_dir_removes_recovery_and_source_and_copies_flash_files(self) -> None:
+        from scripts.ur_pipeline import prepare_flashable_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            (proj / "images").mkdir(parents=True, exist_ok=True)
+            (proj / "Source").mkdir(parents=True, exist_ok=True)
+            (proj / "HyperUR").mkdir(parents=True, exist_ok=True)
+            (proj / "images" / "recovery.img").write_bytes(b"rec")
+            (proj / "images" / "vbmeta.img").write_bytes(b"vbm")
+            (proj / "Source" / "dummy.txt").write_text("x", encoding="utf-8")
+            (proj / "HyperUR" / "super.img").write_bytes(b"sup")
+
+            prepare_flashable_dir(proj, repo_root=REPO_ROOT)
+
+            self.assertFalse((proj / "images" / "recovery.img").exists())
+            self.assertTrue((proj / "images" / "vbmeta.img").is_file())
+            self.assertFalse((proj / "Source").exists())
+            self.assertTrue((proj / "UR_Flashing_Tool_Windows.bat").is_file())
+            self.assertTrue((proj / "META-INF").is_dir())
+
+    def test_avbtool_help_succeeds(self) -> None:
+        avbtool = REPO_ROOT / "bin" / "vbmeta" / "avbtool.py"
+        self.assertTrue(avbtool.is_file())
+        proc = subprocess.run(
+            [sys.executable, str(avbtool), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

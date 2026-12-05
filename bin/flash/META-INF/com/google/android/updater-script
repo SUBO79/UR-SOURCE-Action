@@ -1,0 +1,16 @@
+extract_raw("HyperUR_firmware.txt", "/tmp/hyperur-firmware.txt") || abort("HyperUR: Không thể giải nén HyperUR_firmware.txt từ thư mục gốc của tệp ZIP.");
+ui_print("--- HyperUR_firmware ---");
+run_program("/sbin/sh", "-c", "fd=$(tr '\\000' '\\n' < /proc/$PPID/cmdline | awk 'NR == 3 { print; exit }'); case \"$fd\" in ''|*[!0-9]*) exit 1;; esac; awk '{ sub(/\\r$/, \"\"); print \"ui_print \" $0 }' \"$1\" > \"/proc/$PPID/fd/$fd\"", "hyperur-print-firmware", "/tmp/hyperur-firmware.txt") == "0" || ui_print("HyperUR: Không thể hiển thị thông tin chương trình cơ sở.");
+ui_print("----------------------------");
+run_program("/sbin/sh", "-c", "expected=$(awk '/^[[:space:]]*Codename[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, \"\"); sub(/[[:space:]]+$/, \"\"); value = $0; count++ } END { if (count != 1 || value !~ /^[a-z0-9_]+$/) exit 1; print value }' \"$1\") || exit 1; [ -n \"$2\" ] && [ \"$2\" = \"$expected\" ]", "hyperur-device-check", "/tmp/hyperur-firmware.txt", getprop("ro.product.device")) == "0" || abort("HyperUR: Tên mã bị thiếu, không hợp lệ hoặc không khớp với thiết bị này.");
+ui_print("HyperUR: Tên thiết bị " + getprop("ro.product.device"));
+ui_print("HyperUR: Kiểm tra thiết bị đã hoàn tất.");
+ui_print("Flashing firmware partitions...");
+extract_partitions("images") || abort("Failed to flash partitions!");
+ui_print("Flashing super partitions...");
+extract_partitions("HyperUR") || abort("Failed to flash partitions!");
+ui_print("--- HyperUR_firmware ---");
+run_program("/sbin/sh", "-c", "fd=$(tr '\\000' '\\n' < /proc/$PPID/cmdline | awk 'NR == 3 { print; exit }'); case \"$fd\" in ''|*[!0-9]*) exit 1;; esac; awk '{ sub(/\\r$/, \"\"); print \"ui_print \" $0 }' \"$1\" > \"/proc/$PPID/fd/$fd\"", "hyperur-print-firmware", "/tmp/hyperur-firmware.txt") == "0" || ui_print("HyperUR: Không thể hiển thị thông tin chương trình cơ sở.");
+ui_print("----------------------------");
+run_program("/system/bin/bootctl", "set-active-boot-slot", "0");
+run_program("/sbin/sh", "-c", "rm -f /data/cache/command");

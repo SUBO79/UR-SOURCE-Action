@@ -1,29 +1,10 @@
-# Runtime workdirs & build artifacts
-/build/
-/out/
-*.zip
-build_action.log
-
-# Python caches
 __pycache__/
 *.py[cod]
-*.pyo
-.pytest_cache/
-
-# Cloud upload credentials
+build/
+out/
+*.zip
+*.img
 rclone.conf
 token.pickle
-
-# Runtime device/build state
-/bin/ddevice/*.txt
-/bin/ddevice/requested_build_flags.env
-
-# Materialized deduplicated App assets (hydrated at build time from bin/App/_store)
-/bin/App/OS2_15/
-/bin/App/OS3_15/
-/bin/App/OS3_16/
-
-# External >90MB GMS APKs (downloaded at build time via scripts/prepare_assets.py)
-/bin/gms/product/priv-app/Velvet/Velvet.apk
-/bin/gms/product/app/Gmail/Gmail.apk
-/bin/gms/product/priv-app/Phonesky/Phonesky.apk
+bin/ddevice/*.txt
+.pytest_cache/

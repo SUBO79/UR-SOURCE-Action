@@ -1,5 +1,5 @@
 #!/bin/bash
-set -o pipefail
+set -euo pipefail
 
 work_dir=$(pwd)
 source "$work_dir/functions.sh"
@@ -36,13 +36,12 @@ if [[ "${1:-}" == "setup" ]]; then
     exit 0
 fi
 
-base_rom_code=$(cat "$work_dir/bin/ddevice/base_rom_code.txt")
-rom_os=$(cat "$work_dir/bin/ddevice/rom_os.txt")
-device_code=$(cat "$work_dir/bin/ddevice/device_code.txt")
-baserom_type=$(cat "$work_dir/bin/ddevice/romtype.txt")
-
+base_rom_code=$(cat "$work_dir/bin/ddevice/base_rom_code.txt" 2>/dev/null || echo "Unknown")
+rom_os=$(cat "$work_dir/bin/ddevice/rom_os.txt" 2>/dev/null || echo "HyperOS")
+device_code=$(cat "$work_dir/bin/ddevice/device_code.txt" 2>/dev/null || echo "Unknown")
 polyxver="$(cat "$work_dir/Version" 2>/dev/null || echo '1.0')"
-if [[ $(git branch --show-current 2>/dev/null) == "beta" ]]; then
+
+if [[ $(git branch --show-current 2>/dev/null || echo "main") == "beta" ]]; then
     status="Development"
 else
     status="Official"
@@ -50,50 +49,29 @@ fi
 
 if [[ "$rom_os" == "MIUI" ]]; then
     os_type="MIUI"
-    uploaddir="MIUI"
 else
     os_type="HyperOS"
-    uploaddir="HyperOS"
 fi
 
-install_mods=$(config_flag install_mods)
-install_toolbox=$(config_flag install_toolbox)
-if [[ "$install_mods" == "true" && "$install_toolbox" == "true" ]]; then
-    build_type="Full"
-elif [[ "$install_mods" == "true" && "$install_toolbox" != "true" ]]; then
-    build_type="NoToolbox"
-elif [[ "$install_mods" != "true" && "$install_toolbox" == "true" ]]; then
-    build_type="NoMods"
-else
-    build_type="PureStock"
-fi
+build_type="PureStock"
 current_date=$(date +"%d%m%Y")
 
-repack "Generating flashing script and ZIP package"
-stage_dir="$work_dir/out/${os_type}_${device_code}_${base_rom_code}"
-mkdir -p "$stage_dir/images" "$stage_dir/super"
-
-if [[ ${baserom_type} == 'payload' || ${baserom_type} == 'eu' ]]; then
-    mv -f "$work_dir/build/baserom/images/super.img" "$stage_dir/super/"
-    mv -f "$work_dir/build/baserom/images/"*.img "$stage_dir/images/" 2>/dev/null || true
-elif [[ ${baserom_type} == 'br' ]]; then
-    mv -f "$work_dir/build/baserom/firmware-update/"* "$stage_dir/images/" 2>/dev/null || true
-    mv -f "$work_dir/build/baserom/images/super.img" "$stage_dir/super/"
+stage_dir="$work_dir/build/rom"
+if [[ ! -d "$stage_dir" || ! -f "$stage_dir/HyperUR/super.img" ]]; then
+    error "Built ROM directory missing or incomplete: $stage_dir (expected HyperUR/super.img)"
+    exit 1
 fi
 
-if [[ ! -f "$stage_dir/images/cust.img" ]]; then
-    cp -rf "$work_dir/bin/script2flash/cust.img" "$stage_dir/images/" 2>/dev/null || true
-fi
-cp -rf "$work_dir/bin/script2flash/"*.install "$stage_dir/" 2>/dev/null || true
+mkdir -p "$work_dir/out"
+raw_zip="$work_dir/out/${os_type}_${device_code}_${base_rom_code}.zip"
+rm -f "$raw_zip"
 
+repack "Zipping flashable ROM package from $stage_dir"
 find "$stage_dir" -exec touch -t 200901010000.00 {} + 2>/dev/null || true
 pushd "$stage_dir" >/dev/null || exit 1
-zip -r "${os_type}_${device_code}_${base_rom_code}.zip" ./*
-mv "${os_type}_${device_code}_${base_rom_code}.zip" "$work_dir/out/"
+zip -r "$raw_zip" ./*
 popd >/dev/null || exit 1
-rm -rf "$stage_dir"
 
-raw_zip="$work_dir/out/${os_type}_${device_code}_${base_rom_code}.zip"
 hash=$(md5sum "$raw_zip" | head -c 5)
 final_name="HyperUR_${polyxver}_${device_code}_${base_rom_code}_${hash}_${status}_${current_date}_${build_type}.zip"
 output_file="$work_dir/out/${final_name}"
@@ -125,4 +103,4 @@ else
     rm -rf "$work_dir/build"
 fi
 
-upload "HyperUR ${os_type}_${polyxver} for ${device_code} finished!"
+upload "HyperUR ${os_type}_${polyxver} (${build_type}) for ${device_code} finished!"

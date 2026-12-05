@@ -1,25 +1,24 @@
-# Specification: UR-SOURCE-Action
+# Specification: UR-SOURCE-Action (Pure Stock Baseline)
 
 ## Overview
-`UR-SOURCE-Action` is a standalone, GitHub-Actions-ready Xiaomi/HyperOS ROM build pipeline combining:
-- **Download, Unpack, AVB Patch, Repack & Upload** from `nothingsvn_xiaomi-toolbuild` (normal ROM build mode only: `payload.bin`, `*.new.dat.br`, `xiaomi.eu` sparse `super.img*`).
-- **Headless Framework, SystemUI, Settings, PowerKeeper, Provision & System Mods** extracted from `UR-SOURCE` (`src/tkui/tool.py` + `bin/`).
+Rewrite `UR-SOURCE-Action` as a clean, **zero-patch** GitHub Actions ROM unpack/repack baseline powered directly by **UR-SOURCE**'s native engine (`src/core/` + `bin/Linux/x86_64/` + `bin/vbmeta/` + `bin/flash/`) while keeping ROM downloading from `nothingsvn_xiaomi-toolbuild` (`bin/ddevice/getROM.sh`) and Google Drive upload (`uploadROM.sh` + `upload_rom_api.py`).
 
-## Requirements & Acceptance Criteria
-1. **Standard Build Pipeline (`build.sh` -> `packROM.sh` -> `uploadROM.sh`)**
-   - Supports URL/local ROM download via `bin/ddevice/getROM.sh`.
-   - Unpacks `payload.bin`, `new.dat.br`, and `xiaomi.eu` `super.img*` into `build/baserom/images/`.
-   - Validates ROM tree (`system` + `vendor` `build.prop`), resolves EU codenames, runs `fetchINFO.sh` + `genInstall.sh`.
-   - Hydrates deduplicated `bin/App/` assets and fetches >90 MB GMS assets externally when `China` ROM & GMS enabled.
-   - Runs `scripts/run_ur_mods.py` cleanly without GUI/Tkinter or Windows binaries.
-   - Applies `bin/package/DISABLE_AVB/DISABLEavb.sh`, repacks `EXT`/`EROFS` + `super.img`, and packages flashable `.zip` (`HyperUR_<Version>_<Device>_<RomCode>_<Hash>_<Status>_<Date>_<BuildType>.zip`).
-2. **Asset Deduplication & GitHub 100 MB Compliance**
-   - Every git-tracked file in `UR-SOURCE-Action/` MUST be `< 99 MB` (no file >= 100 MB).
-   - `bin/App/` deduplicates identical APKs/XMLs across `OS2_15`, `OS3_15`, `OS3_16` into `bin/App/_store/<sha256[:16]>_<filename>` with `bin/App/manifest.json`.
-   - External GMS APKs >= 90 MB (`Velvet.apk`, `Gmail.apk`, `Phonesky.apk`) are described in `bin/external_gms.json` and fetched on demand.
-3. **Optional Notifications & Cloud Upload**
-   - `notify.py` gracefully no-ops with exit code 0 when `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHANNEL_ID` is absent.
-   - `uploadROM.sh setup` & `uploadROM.sh` gracefully skip Google Drive upload when secrets/folder ID are absent while still creating the flashable ZIP in `out/`.
-4. **Line Endings & CI Verification**
-   - All `.sh` files use LF (`\n`), no CRLF (`\r\n`).
-   - Headless import/execution of `ur_mods.engine`, `scripts/prepare_assets.py`, `scripts/run_ur_mods.py` works with `tkinter` unavailable.
+## Functional Requirements
+1. **Zero Patches / Zero Mods**: Remove all ROM patches/mods (`ur_mods/`, `scripts/run_ur_mods.py`, `scripts/prepare_assets.py`, `bin/App`, `bin/gms`, `bin/fonts`, `bin/media`, `bin/overlay_language`, `bin/wukong_toolbox`, `bin/debloat`, `bin/dfs`, `bin/maxfps`, `bin/notification`, `bin/prop`, `bin/q_fix`, `bin/themal`, `bin/apktool`, `bin/redivision`, etc.).
+2. **ROM Download**: Keep `bin/ddevice/getROM.sh` + `functions.sh` (`aria2c`) to download Xiaomi official / SourceForge ROMs and extract device/version metadata.
+3. **Headless UR-SOURCE Pipeline (`scripts/ur_pipeline.py`)**:
+   - **Stage 1 (Extract)**: Extract `payload.bin` (or `super.img` / `*.new.dat.br`) into `build/rom/Source/`, optionally deleting source ZIP to conserve runner disk space.
+   - **Stage 2 (Disable VBMeta + Firmware Images)**: Run `src/core/vbmeta_pack.py` (`avbtool.py --set_hashtree_disabled_flag`) on `vbmeta.img`, then move non-logical firmware `.img` files into `build/rom/images/`.
+   - **Stage 3 (Unpack Logical Partitions)**: Unpack logical partitions (`erofs` via `extract.erofs`, `ext` via `imgextractor`, `f2fs` via `imgkit`) and persist `Source/config/parts_info`.
+   - **Stage 4 (`HyperUR_firmware.txt`)**: Read `build.prop` files (first-write-wins) and generate `build/rom/HyperUR_firmware.txt` with `Codename=`, `Device name=`, `MI version=`, `Android release=`.
+   - **Stage 5 (Repack Logical Partitions)**: Patch `fs_config` (`fspatch`) and `file_contexts` (`contextpatch` + `bin/context_rules.json`), repack with `mkfs.erofs` / `make_ext4fs` / `mkfs.f2fs` + `sload.f2fs`, log per-partition status and print a `Partition Pack Summary` (succeeded/failed counts & names; fail fast if any partition fails).
+   - **Stage 6 (Repack `super.img`)**: Read super group/size from `payload.bin` via `src/core/getsuper.py`, apply `DEVICE_SUPER_SIZE_OVERRIDES` (`houji`, `shennong`, `goku`), run `lpmake` Virtual-AB `--sparse`, clean individual `.img` files, and rename `Output/` to `HyperUR/`.
+   - **Stage 7 (Stage Flashable Folder)**: Delete `images/recovery.img`, copy `bin/flash/*` (`META-INF/`, `UR_Flashing_Tool_Windows.bat`) into `build/rom/`, delete `Source/`.
+4. **Package & Upload (`uploadROM.sh`)**: ZIP `build/rom/*` into `out/HyperUR_<Version>_<device_code>_<base_rom_code>_<hash>_<status>_<date>_PureStock.zip` and upload to Google Drive folder `1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI` under `<device_code>/`.
+5. **GitHub Actions (`.github/workflows/build.yml`)**: Ubuntu 26.04 (`ubuntu-latest`) compatible — no `/etc/apt/sources.list.d` deletion, no `sudo -E`, no JDK, `sudo pip3 install --break-system-packages --ignore-installed`.
+
+## Acceptance Criteria
+- `src/core/*` and `scripts/ur_pipeline.py` import cleanly headless (no `tkinter`).
+- No leftover patch directories or files >= 99 MB exist in the repository.
+- All shell scripts use LF line endings and pass `bash -n`.
+- All Python files pass `py_compile` and unit tests (`python -m unittest discover -s tests -v`).
