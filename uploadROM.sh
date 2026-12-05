@@ -53,7 +53,11 @@ else
     os_type="HyperOS"
 fi
 
-build_type="PureStock"
+if [[ "$(config_flag enable_framework_mods)" == "true" ]]; then
+    build_type="FrameworkMod"
+else
+    build_type="PureStock"
+fi
 current_date=$(date +"%d%m%Y")
 
 stage_dir="$work_dir/build/rom"

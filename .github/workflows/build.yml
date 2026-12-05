@@ -1,4 +1,4 @@
-name: Build HyperUR ROM (Pure Stock)
+name: Build HyperUR ROM
 
 on:
   workflow_dispatch:
@@ -17,6 +17,16 @@ on:
         required: false
         default: ''
         type: string
+      enable_framework_mods:
+        description: 'Apply UR-SOURCE framework mods (framework/services/miui-framework/miui-services)'
+        required: false
+        default: true
+        type: boolean
+      wukong_toolbox:
+        description: 'Include Wukong Toolbox framework hooks & HyperUR Manager'
+        required: false
+        default: true
+        type: boolean
       upload_gdrive:
         description: 'Upload final ROM ZIP to Google Drive'
         required: false
@@ -48,7 +58,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y aria2 zip unzip openssl bc curl python3 python3-pip
+          sudo apt-get install -y aria2 zip unzip openssl bc curl python3 python3-pip openjdk-17-jdk-headless
           sudo pip3 install --break-system-packages --ignore-installed --no-cache-dir \
             requests protobuf zstandard lz4 \
             google-api-python-client google-auth-httplib2 google-auth-oauthlib
@@ -57,6 +67,8 @@ jobs:
       - name: Configure Build Options
         run: |
           sed -i "s/^upload_gdrive=.*/upload_gdrive=${{ inputs.upload_gdrive }}/" config.env
+          sed -i "s/^enable_framework_mods=.*/enable_framework_mods=${{ inputs.enable_framework_mods }}/" config.env
+          sed -i "s/^wukong_toolbox=.*/wukong_toolbox=${{ inputs.wukong_toolbox }}/" config.env
           cat config.env
 
       - name: Setup Google Drive Token

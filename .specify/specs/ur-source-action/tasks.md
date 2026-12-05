@@ -5,3 +5,4 @@
 - [x] T3: Implement headless `scripts/ur_pipeline.py` (7-stage pure UR-SOURCE pipeline)
 - [x] T4: Rewrite `config.env`, `build.sh`, `uploadROM.sh`, `.github/workflows/build.yml`, `.gitignore`, `README.md`, and `.specify/` docs
 - [x] T5: Write `tests/test_ur_pipeline.py`, update `tests/test_shell_scripts.py`, normalize LF line endings, and verify full test suite passes
+- [x] T6: Add Stage 4.5 UR-SOURCE framework mods (`src/core/framework_mods.py` + `bin/{apktool,dfs,notification,wukong_toolbox}`) with Linux path fixes, OpenJDK 17 in CI, and end-to-end JAR cycle unit test

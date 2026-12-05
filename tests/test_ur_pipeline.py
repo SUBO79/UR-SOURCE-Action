@@ -214,6 +214,131 @@ class TestUrPipeline(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_framework_mods_headless_import_and_config(self) -> None:
+        from scripts.ur_pipeline import load_framework_mod_config
+
+        real_import = builtins.__import__
+
+        def blocking_import(name, *args, **kwargs):
+            if name == "tkinter" or name.startswith("tkinter."):
+                raise ModuleNotFoundError("No module named 'tkinter'")
+            return real_import(name, *args, **kwargs)
+
+        builtins.__import__ = blocking_import
+        try:
+            mod = importlib.import_module("src.core.framework_mods")
+            importlib.reload(mod)
+            self.assertEqual(len(mod.FRAMEWORK_MOD_KEYS), 12)
+        finally:
+            builtins.__import__ = real_import
+
+        enabled = load_framework_mod_config(repo_root=REPO_ROOT)
+        self.assertEqual(len(enabled), 12)
+        self.assertIn("disable_signature_verification", enabled)
+        self.assertIn("wukong_toolbox", enabled)
+
+    def test_framework_mods_end_to_end_jar_cycle(self) -> None:
+        import shutil
+        import zipfile
+        from src.core.framework_mods import run_framework_mods
+
+        if not shutil.which("java") or not shutil.which("jar"):
+            self.skipTest("java/jar not available on PATH")
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        self.assertTrue(smali_jar.is_file())
+
+        def _make_jar(out_jar: Path, smali_rel_to_content: dict[str, str]) -> None:
+            with tempfile.TemporaryDirectory() as build_tmp:
+                smali_dir = Path(build_tmp) / "smali"
+                jar_stage = Path(build_tmp) / "stage"
+                jar_stage.mkdir(parents=True, exist_ok=True)
+                for rel, content in smali_rel_to_content.items():
+                    p = smali_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8", newline="\n")
+                dex_out = jar_stage / "classes.dex"
+                r1 = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(smali_dir), "-o", str(dex_out), "--api", "33"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                out_jar.parent.mkdir(parents=True, exist_ok=True)
+                r2 = subprocess.run(
+                    ["jar", "cfM", str(out_jar), "-C", str(jar_stage), "."],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            source = proj / "Source"
+            sys_fw = source / "system" / "system" / "framework"
+            ext_fw = source / "system_ext" / "framework"
+            odm_prop = source / "odm" / "etc" / "build.prop"
+            sys_prop = source / "system" / "system" / "build.prop"
+            odm_prop.parent.mkdir(parents=True, exist_ok=True)
+            sys_prop.parent.mkdir(parents=True, exist_ok=True)
+            odm_prop.write_text("ro.system.build.version.release=16\n", encoding="utf-8")
+            sys_prop.write_text("ro.control_privapp_permissions=enforce\n", encoding="utf-8")
+
+            dummy_class = (
+                ".class public Lcom/example/Dummy;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method public constructor <init>()V\n"
+                "    .locals 0\n"
+                "    invoke-direct {p0}, Ljava/lang/Object;-><init>()V\n"
+                "    return-void\n"
+                ".end method\n"
+            )
+            pms_utils = (
+                ".class public Lcom/android/server/pm/PackageManagerServiceUtils;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method public static checkDowngrade(Ljava/lang/Object;)V\n"
+                "    .locals 1\n"
+                "    const/4 v0, 0x1\n"
+                "    return-void\n"
+                ".end method\n"
+            )
+            _make_jar(sys_fw / "framework.jar", {"com/example/Dummy.smali": dummy_class})
+            _make_jar(sys_fw / "services.jar", {"com/android/server/pm/PackageManagerServiceUtils.smali": pms_utils})
+            _make_jar(ext_fw / "miui-framework.jar", {"com/example/Dummy.smali": dummy_class})
+            _make_jar(ext_fw / "miui-services.jar", {"com/example/Dummy.smali": dummy_class})
+
+            applied = run_framework_mods(
+                proj,
+                ["disable_flag_secure", "fix_notification", "allow_apk_downgrade", "wukong_toolbox"],
+            )
+            self.assertEqual(
+                applied,
+                ["disable_flag_secure", "fix_notification", "wukong_toolbox", "allow_apk_downgrade"],
+            )
+
+            # 1. All 4 JARs restored with valid classes.dex
+            for jar_path in (
+                sys_fw / "framework.jar",
+                sys_fw / "services.jar",
+                ext_fw / "miui-framework.jar",
+                ext_fw / "miui-services.jar",
+            ):
+                self.assertTrue(jar_path.is_file(), f"Missing restored {jar_path}")
+                with zipfile.ZipFile(jar_path, "r") as zf:
+                    self.assertIn("classes.dex", zf.namelist())
+
+            # 2. wukong_toolbox merged into Source/system_ext (NOT proj/system_ext)
+            self.assertTrue((source / "system_ext" / "priv-app" / "HyperUR" / "UR_manager.apk").is_file())
+            self.assertTrue((source / "system_ext" / "etc" / "permissions" / "privapp-permissions-ur.xml").is_file())
+            self.assertFalse((proj / "system_ext").exists())
+
+            # 3. build.prop updated cleanly
+            bp_text = sys_prop.read_text(encoding="utf-8")
+            self.assertIn("ro.control_privapp_permissions=log", bp_text)
+            self.assertIn("ro.product.ur_device=ur_global", bp_text)
+
+            # 4. Temp unpacked dirs & staging jars cleaned up
+            for stale in ("framework_unpacked", "services_unpacked", "miui_framework_unpacked", "miui_services_unpacked", "framework.jar", "services.jar", "smali.jar", "baksmali.jar"):
+                self.assertFalse((source / stale).exists(), f"Stale staging artifact left behind: {stale}")
+
 
 if __name__ == "__main__":
     unittest.main()

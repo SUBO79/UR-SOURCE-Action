@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.core import contextpatch, ext4, fspatch, imgextractor, lpunpack, utils, vbmeta_pack
+from src.core import contextpatch, ext4, framework_mods, fspatch, imgextractor, lpunpack, utils, vbmeta_pack
 from src.core.getsuper import get_super_info
 from src.core.payload_extract import extract_partitions_from_payload
 from src.core.utils import JsonEdit, Sdat2img, gettype, is_empty_img
@@ -1001,6 +1001,31 @@ def prepare_flashable_dir(project_root: str | Path, repo_root: Path | None = Non
 
 
 # ---------------------------------------------------------------------------
+# Stage 4.5: UR-SOURCE Framework Mods (config.env driven)
+# ---------------------------------------------------------------------------
+
+def load_framework_mod_config(repo_root: Path | None = None) -> list[str]:
+    """Parse ``config.env`` and return the ordered list of enabled framework mods."""
+    root = Path(repo_root) if repo_root else REPO_ROOT
+    cfg_path = root / "config.env"
+    if not cfg_path.is_file():
+        return []
+    flags: dict[str, str] = {}
+    for raw in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        flags[key.strip()] = val.strip().lower()
+    if flags.get("enable_framework_mods", "false") != "true":
+        return []
+    return [
+        key for key in framework_mods.FRAMEWORK_MOD_KEYS
+        if flags.get(key, "false") == "true"
+    ]
+
+
+# ---------------------------------------------------------------------------
 # End-to-end runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -1009,6 +1034,7 @@ def run_pipeline(
     project_dir: str | Path,
     delete_source_zip: bool = False,
     repo_root: Path | None = None,
+    disable_framework_mods: bool = False,
 ) -> Path:
     proj = Path(project_dir).resolve()
     proj.mkdir(parents=True, exist_ok=True)
@@ -1024,19 +1050,24 @@ def run_pipeline(
     ok_info, meta = write_ur_info_rom(source_dir)
     if ok_info:
         sync_ddevice_metadata(meta, repo_root=root)
+    if not disable_framework_mods:
+        enabled_fw_mods = load_framework_mod_config(repo_root=root)
+        if enabled_fw_mods:
+            framework_mods.run_framework_mods(proj, enabled_fw_mods)
     repack_logical_partitions(source_dir, output_dir, repo_root=root)
     repack_super(proj, source_dir, output_dir, repo_root=root)
     prepare_flashable_dir(proj, repo_root=root)
 
-    print(f"\n[DONE] Pure UR-SOURCE pipeline finished in {time.time() - t_start:.1f}s -> {proj}", flush=True)
+    print(f"\n[DONE] UR-SOURCE pipeline finished in {time.time() - t_start:.1f}s -> {proj}", flush=True)
     return proj
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Headless pure-UR-SOURCE ROM unpack/repack pipeline (zero patches).")
+    parser = argparse.ArgumentParser(description="Headless UR-SOURCE ROM unpack/repack pipeline with optional framework mods.")
     parser.add_argument("--rom", required=True, help="Path to stock ROM .zip or payload.bin")
     parser.add_argument("--project-dir", required=True, help="Output project directory (will contain HyperUR/, images/, HyperUR_firmware.txt, flash scripts)")
     parser.add_argument("--delete-source-zip", action="store_true", help="Delete the source ROM zip right after extraction to save disk space")
+    parser.add_argument("--disable-framework-mods", action="store_true", help="Skip Stage 4.5 framework mods regardless of config.env")
     return parser.parse_args(argv)
 
 
@@ -1046,6 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
         rom_path=args.rom,
         project_dir=args.project_dir,
         delete_source_zip=args.delete_source_zip,
+        disable_framework_mods=args.disable_framework_mods,
     )
     return 0
 
