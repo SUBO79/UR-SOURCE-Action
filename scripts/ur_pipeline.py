@@ -274,7 +274,7 @@ def disable_vbmeta(source_dir: str | Path) -> str | None:
     if not os.path.isfile(stock_vbmeta):
         print("[WARN] No vbmeta.img found in Source/, skipping vbmeta_pack.", flush=True)
         return None
-    out = vbmeta_pack.find_and_pack(source_dir, replace_original=True)
+    out = vbmeta_pack.pack_vbmeta(stock_vbmeta)
     if not out or not os.path.isfile(out):
         raise RuntimeError(f"vbmeta_pack failed for {stock_vbmeta}")
     print(f"[OK] Patched VBMeta ready: {out}", flush=True)

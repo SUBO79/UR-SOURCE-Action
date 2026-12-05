@@ -161,6 +161,25 @@ class TestUrPipeline(unittest.TestCase):
             self.assertTrue((proj / "UR_Flashing_Tool_Windows.bat").is_file())
             self.assertTrue((proj / "META-INF").is_dir())
 
+    def test_disable_vbmeta_calls_pack_vbmeta_with_valid_signature(self) -> None:
+        from unittest.mock import patch
+        from scripts.ur_pipeline import disable_vbmeta
+        from src.core import vbmeta_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            source.mkdir(parents=True, exist_ok=True)
+            # Missing vbmeta.img -> returns None without error
+            self.assertIsNone(disable_vbmeta(source))
+
+            # Present vbmeta.img -> calls pack_vbmeta(stock_vbmeta) with valid signature
+            vbm = source / "vbmeta.img"
+            vbm.write_bytes(b"AVB0")
+            with patch.object(vbmeta_pack, "pack_vbmeta", wraps=lambda p: p) as mock_pack:
+                res = disable_vbmeta(source)
+                self.assertEqual(res, str(vbm))
+                mock_pack.assert_called_once_with(str(vbm))
+
     def test_avbtool_help_succeeds(self) -> None:
         avbtool = REPO_ROOT / "bin" / "vbmeta" / "avbtool.py"
         self.assertTrue(avbtool.is_file())
