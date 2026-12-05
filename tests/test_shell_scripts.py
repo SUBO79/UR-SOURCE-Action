@@ -95,6 +95,9 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("sudo env", workflow)
         self.assertIn("actions/checkout@v5", workflow)
         self.assertIn("--break-system-packages", workflow)
+        for line in workflow.splitlines():
+            if line.lstrip().startswith("if:"):
+                self.assertNotIn("secrets.", line, f"GitHub Actions disallows secrets in step if: {line}")
 
         cfg = (REPO_ROOT / "config.env").read_text(encoding="utf-8")
         self.assertIn("gdrive_folder_id=1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI", cfg)
