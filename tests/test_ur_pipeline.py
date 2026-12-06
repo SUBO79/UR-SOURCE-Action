@@ -835,6 +835,89 @@ class TestUrPipeline(unittest.TestCase):
             self.assertIn("Phát hiện ROM Android 15 (OS2)", out)
             self.assertIn("Đã thay thế MiuiSystemUI.apk bằng MiuiSystemUI_redivision.apk", out)
 
+    def test_fonts_mod_nothingsvn_profiles(self) -> None:
+        from src.core.system_mods import apply_fonts_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fonts_src = root / "fonts_src"
+            # Build synthetic nothingsvn Fonts tree
+            for rel, data in (
+                ("HyperOS/MiSansLatinVF.ttf", b"new_latin"),
+                ("HyperOS/MiSansVF.ttf", b"new_vf"),
+                ("HyperOS/MiSansVF_Overlay.ttf", b"new_overlay"),
+                ("HyperOS/NotoColorEmoji.ttf", b"new_emoji"),
+                ("HyperOS/Roboto-Regular.ttf", b"new_roboto"),
+                ("HyperOS/A14/MiSansLatinVF.ttf", b"a14_latin"),
+                ("HyperOS/A14/MiSansVF.ttf", b"a14_vf"),
+                ("HyperOS/A14/NotoColorEmoji.ttf", b"a14_emoji"),
+                ("HyperOS/A14/Roboto-Regular.ttf", b"a14_roboto"),
+                ("MIUI/fonts.xml", b"<familyset/>"),
+                ("MIUI/MiSansVF.ttf", b"miui_vf"),
+                ("MIUI/NotoColorEmoji.ttf", b"miui_emoji"),
+            ):
+                p = fonts_src / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+
+            # 1. HyperOS A15 China -> system/system/fonts (5) + product/fonts (4)
+            w_a15 = root / "rom_a15"
+            (w_a15 / "system" / "system" / "fonts").mkdir(parents=True, exist_ok=True)
+            (w_a15 / "product").mkdir(parents=True, exist_ok=True)
+            (w_a15 / "system" / "system" / "build.prop").write_text(
+                "ro.mi.os.version.incremental=OS2.0.215.0.VMCCNXM\n"
+                "ro.build.version.release=15\n",
+                encoding="utf-8",
+            )
+            (w_a15 / "system" / "system" / "fonts" / "MiSansVF.ttf").write_bytes(b"old_vf")
+            (w_a15 / "system" / "system" / "fonts" / "KeepOther.ttf").write_bytes(b"keep")
+            cnt_a15 = apply_fonts_mod(str(w_a15), source=str(fonts_src))
+            self.assertEqual(cnt_a15, 9)
+            self.assertEqual((w_a15 / "system" / "system" / "fonts" / "MiSansVF.ttf").read_bytes(), b"new_vf")
+            self.assertEqual((w_a15 / "system" / "system" / "fonts" / "KeepOther.ttf").read_bytes(), b"keep")
+            self.assertEqual((w_a15 / "product" / "fonts" / "NotoColorEmoji.ttf").read_bytes(), b"a14_emoji")
+            self.assertFalse((w_a15 / "product" / "fonts" / "MiSansVF_Overlay.ttf").exists())
+
+            # 2. HyperOS A13 China -> system/system/fonts (5) ONLY, no product/fonts
+            w_a13 = root / "rom_a13"
+            (w_a13 / "system" / "system" / "fonts").mkdir(parents=True, exist_ok=True)
+            (w_a13 / "product").mkdir(parents=True, exist_ok=True)
+            (w_a13 / "system" / "system" / "build.prop").write_text(
+                "ro.mi.os.version.incremental=OS1.0.5.0.TMCCNXM\n"
+                "ro.build.version.release=13\n",
+                encoding="utf-8",
+            )
+            cnt_a13 = apply_fonts_mod(str(w_a13), source=str(fonts_src))
+            self.assertEqual(cnt_a13, 5)
+            self.assertFalse((w_a13 / "product" / "fonts").exists())
+
+            # 3. MIUI China -> system/system/etc/fonts.xml + system/system/fonts (2)
+            w_miui = root / "rom_miui"
+            (w_miui / "system" / "system" / "fonts").mkdir(parents=True, exist_ok=True)
+            (w_miui / "system" / "system" / "build.prop").write_text(
+                "ro.miui.ui.version.name=V14.0.8.0.TMCCNXM\n"
+                "ro.build.version.release=13\n",
+                encoding="utf-8",
+            )
+            cnt_miui = apply_fonts_mod(str(w_miui), source=str(fonts_src))
+            self.assertEqual(cnt_miui, 3)
+            self.assertEqual((w_miui / "system" / "system" / "etc" / "fonts.xml").read_bytes(), b"<familyset/>")
+            self.assertEqual((w_miui / "system" / "system" / "fonts" / "MiSansVF.ttf").read_bytes(), b"miui_vf")
+
+            # 4. Global ROM -> skipped (0)
+            w_global = root / "rom_global"
+            (w_global / "system" / "system" / "fonts").mkdir(parents=True, exist_ok=True)
+            (w_global / "product").mkdir(parents=True, exist_ok=True)
+            (w_global / "system" / "system" / "build.prop").write_text(
+                "ro.mi.os.version.incremental=OS2.0.10.0.VMCMIXM\n"
+                "ro.miui.build.region=global\n"
+                "ro.build.version.release=15\n",
+                encoding="utf-8",
+            )
+            cnt_global = apply_fonts_mod(str(w_global), source=str(fonts_src))
+            self.assertEqual(cnt_global, 0)
+            self.assertFalse((w_global / "product" / "fonts").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

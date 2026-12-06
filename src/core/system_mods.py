@@ -684,10 +684,103 @@ def copy_media_to_project(work_dir: str, source: str | None = None) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 8. Fonts Mod (overwrite in-place, preserving other existing fonts)
+# 8. Fonts Mod (ported from nothingsvn UpdateFile/Fonts/update.sh)
 # ---------------------------------------------------------------------------
 
 DEFAULT_FONTS_SOURCE = os.path.join(cwd_path, "bin", "fonts")
+_HYPEROS_MISANS_REMOVE = ("MiSansLatinVF.ttf", "MiSansVF.ttf", "MiSansVF_Overlay.ttf")
+
+
+def _is_global_rom_for_fonts(work_dir: str) -> bool:
+    """Return True if ROM is Global / non-China (matching nothingsvn Fonts/update.sh)."""
+    region = _get_build_prop_value(work_dir, "ro.miui.build.region")
+    if region:
+        return region.strip().lower() != "cn"
+
+    mod_dev = _get_build_prop_value(work_dir, "ro.product.mod_device")
+    if mod_dev and mod_dev.strip().lower().endswith("_global"):
+        return True
+
+    inc = _get_build_prop_value(work_dir, "ro.mi.os.version.incremental") or _get_build_prop_value(
+        work_dir, "ro.miui.ui.version.name"
+    )
+    if inc:
+        u = inc.strip().upper()
+        if "CNXM" in u:
+            return False
+        if re.search(r"(?:MI|EU|IN|ID|RU|TW|TR|JP)XM", u):
+            return True
+
+    dev_type_file = REPO_ROOT / "bin" / "ddevice" / "device_type.txt"
+    if dev_type_file.is_file():
+        dt = _read_text(str(dev_type_file), "").strip()
+        if dt and dt.lower() != "china":
+            return True
+
+    return False
+
+
+def _detect_fonts_rom_profile(work_dir: str) -> tuple[str, int]:
+    """Detect ``(rom_os, android_ver)`` where ``rom_os`` is ``'MIUI'`` or ``'HyperOS'``."""
+    miui_ver_raw = (
+        _get_build_prop_value(work_dir, "ro.mi.os.version.incremental")
+        or _get_build_prop_value(work_dir, "ro.miui.ui.version.name")
+        or ""
+    ).strip()
+
+    u = miui_ver_raw.upper()
+    if u.startswith("OS"):
+        rom_os = "HyperOS"
+    elif re.match(r"^(?:V1[234]|MIUI)", u):
+        rom_os = "MIUI"
+    else:
+        rom_os_txt = REPO_ROOT / "bin" / "ddevice" / "rom_os.txt"
+        rom_os_val = _read_text(str(rom_os_txt), "").strip().upper() if rom_os_txt.is_file() else ""
+        rom_os = "MIUI" if rom_os_val == "MIUI" else "HyperOS"
+
+    android_ver: int | None = None
+    rel_raw = (
+        _get_build_prop_value(work_dir, "ro.system.build.version.release")
+        or _get_build_prop_value(work_dir, "ro.build.version.release")
+        or ""
+    ).strip()
+    m_rel = re.match(r"(\d+)", rel_raw)
+    if m_rel:
+        android_ver = int(m_rel.group(1))
+    else:
+        sdk_raw = (
+            _get_build_prop_value(work_dir, "ro.system.build.version.sdk")
+            or _get_build_prop_value(work_dir, "ro.build.version.sdk")
+            or ""
+        ).strip()
+        if sdk_raw.isdigit():
+            sdk = int(sdk_raw)
+            android_ver = {33: 13, 34: 14, 35: 15, 36: 16}.get(sdk, max(13, sdk - 20))
+
+    if android_ver is None:
+        android_ver = 14
+
+    return rom_os, android_ver
+
+
+def _copy_ttf_dir(src_dir: str, dst_dir: str) -> int:
+    """Copy top-level ``*.ttf`` files from ``src_dir`` into ``dst_dir`` (unlinking symlinks)."""
+    if not os.path.isdir(src_dir):
+        return 0
+    os.makedirs(dst_dir, exist_ok=True)
+    copied = 0
+    for fname in sorted(os.listdir(src_dir)):
+        if not fname.lower().endswith(".ttf"):
+            continue
+        src_file = os.path.join(src_dir, fname)
+        if not os.path.isfile(src_file):
+            continue
+        dst_file = os.path.join(dst_dir, fname)
+        if os.path.islink(dst_file):
+            os.unlink(dst_file)
+        shutil.copy2(src_file, dst_file)
+        copied += 1
+    return copied
 
 
 def apply_fonts_mod(work_dir: str, source: str | None = None) -> int:
@@ -696,22 +789,74 @@ def apply_fonts_mod(work_dir: str, source: str | None = None) -> int:
         print(f"[fonts_mod] Source folder missing or empty: {src_fonts} (skipped)")
         return 0
 
-    sar_fonts = os.path.join(work_dir, "system", "system", "fonts")
-    non_sar_fonts = os.path.join(work_dir, "system", "fonts")
-    if os.path.isdir(sar_fonts) or os.path.isdir(os.path.join(work_dir, "system", "system")):
-        target_fonts = sar_fonts
-    elif os.path.isdir(non_sar_fonts) or os.path.isdir(os.path.join(work_dir, "system")):
-        target_fonts = non_sar_fonts
+    if _is_global_rom_for_fonts(work_dir):
+        print("[fonts_mod] Global ROM detected; skipping font replacement.", flush=True)
+        return 0
+
+    sar_sys = os.path.join(work_dir, "system", "system")
+    non_sar_sys = os.path.join(work_dir, "system")
+    if os.path.isdir(sar_sys):
+        system_root = sar_sys
+    elif os.path.isdir(non_sar_sys):
+        system_root = non_sar_sys
     else:
         print(f"[fonts_mod] system/ partition not found in {work_dir}")
         return 0
 
-    os.makedirs(target_fonts, exist_ok=True)
+    system_fonts = os.path.join(system_root, "fonts")
+    system_etc = os.path.join(system_root, "etc")
+    product_root = _resolve_partition_root(work_dir, "product")
+
+    hyperos_dir = os.path.join(src_fonts, "HyperOS")
+    miui_dir = os.path.join(src_fonts, "MIUI")
     copied = 0
+
+    if os.path.isdir(hyperos_dir) or os.path.isdir(miui_dir):
+        rom_os, android_ver = _detect_fonts_rom_profile(work_dir)
+        if rom_os == "MIUI":
+            fonts_xml_src = os.path.join(miui_dir, "fonts.xml")
+            if os.path.isfile(fonts_xml_src):
+                os.makedirs(system_etc, exist_ok=True)
+                shutil.copy2(fonts_xml_src, os.path.join(system_etc, "fonts.xml"))
+                copied += 1
+            copied += _copy_ttf_dir(miui_dir, system_fonts)
+            print(
+                f"[fonts_mod] MIUI China ROM: copied {copied} file(s) -> "
+                f"{os.path.relpath(system_fonts, work_dir)} & etc/fonts.xml",
+                flush=True,
+            )
+            return copied
+
+        # HyperOS (OS1/OS2/OS3/OS4+)
+        for rm_name in _HYPEROS_MISANS_REMOVE:
+            rm_target = os.path.join(system_fonts, rm_name)
+            if os.path.lexists(rm_target):
+                _remove_path_force(rm_target)
+
+        sys_copied = _copy_ttf_dir(hyperos_dir, system_fonts)
+        copied += sys_copied
+
+        prod_copied = 0
+        a14_dir = os.path.join(hyperos_dir, "A14")
+        if android_ver >= 14 and product_root and os.path.isdir(a14_dir):
+            product_fonts = os.path.join(product_root, "fonts")
+            prod_copied = _copy_ttf_dir(a14_dir, product_fonts)
+            copied += prod_copied
+
+        print(
+            f"[fonts_mod] HyperOS A{android_ver} China ROM: copied {sys_copied} -> "
+            f"{os.path.relpath(system_fonts, work_dir)}"
+            + (f", {prod_copied} -> {os.path.relpath(os.path.join(product_root, 'fonts'), work_dir)}" if prod_copied else ""),
+            flush=True,
+        )
+        return copied
+
+    # Fallback for legacy flat bin/fonts/ directory
+    os.makedirs(system_fonts, exist_ok=True)
     overwritten = 0
     for root_dir, _dirs, files in os.walk(src_fonts):
         rel = os.path.relpath(root_dir, src_fonts)
-        dst_dir = target_fonts if rel == "." else os.path.join(target_fonts, rel)
+        dst_dir = system_fonts if rel == "." else os.path.join(system_fonts, rel)
         os.makedirs(dst_dir, exist_ok=True)
         for fname in files:
             dst_file = os.path.join(dst_dir, fname)
@@ -722,7 +867,7 @@ def apply_fonts_mod(work_dir: str, source: str | None = None) -> int:
             shutil.copy2(os.path.join(root_dir, fname), dst_file)
             copied += 1
 
-    print(f"[fonts_mod] Copied {copied} font file(s) ({overwritten} overwritten) -> {os.path.relpath(target_fonts, work_dir)}", flush=True)
+    print(f"[fonts_mod] Copied {copied} font file(s) ({overwritten} overwritten) -> {os.path.relpath(system_fonts, work_dir)}", flush=True)
     return copied
 
 
