@@ -65,6 +65,7 @@ BUILD_PROP_ODM_KEYS: tuple[str, ...] = (
 BUILD_PROP_ANDROID_KEYS: tuple[str, ...] = (
     "ro.build.version.release",
     "ro.system.build.version.release",
+    "ro.vendor.build.version.release",
 )
 
 BUILD_PROP_ALL_KEYS: tuple[str, ...] = BUILD_PROP_ODM_KEYS + BUILD_PROP_ANDROID_KEYS
@@ -488,6 +489,7 @@ def write_ur_info_rom(project_dir: str | Path) -> tuple[bool, dict[str, str]]:
     android_release = (
         aggregated.get("ro.system.build.version.release")
         or aggregated.get("ro.build.version.release")
+        or aggregated.get("ro.vendor.build.version.release")
         or ""
     )
 
@@ -533,10 +535,14 @@ def sync_ddevice_metadata(meta: dict[str, str], repo_root: Path | None = None) -
     root = Path(repo_root) if repo_root else REPO_ROOT
     ddir = root / "bin" / "ddevice"
     ddir.mkdir(parents=True, exist_ok=True)
+    android_ver = (meta.get("android_release") or "").strip()
+    if android_ver.endswith(".0"):
+        android_ver = android_ver[:-2]
     mapping = {
         "device.txt": (meta.get("device") or "").upper(),
         "os_ver.txt": meta.get("mi_incremental") or "",
-        "android_ver.txt": meta.get("android_release") or "",
+        "android_ver.txt": android_ver,
+        "androidver.txt": android_ver,
         "rom_code.txt": meta.get("mi_incremental") or "",
     }
     for fname, val in mapping.items():

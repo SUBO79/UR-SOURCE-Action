@@ -134,7 +134,12 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn('build_type="PureStock"', upload_sh)
         self.assertIn('os_folder="$rom_os"', upload_sh)
         self.assertIn('drive_target_path="${device_code}/${os_folder}/"', upload_sh)
-        self.assertIn('zip -r -X "$raw_zip" ./*', upload_sh)
+        self.assertIn(
+            'final_name="HyperUR_${device_code}_${base_rom_code}_${android_ver}_${current_date}.zip"',
+            upload_sh,
+        )
+        self.assertIn('zip -r -X "$output_file" ./*', upload_sh)
+        self.assertNotIn("md5sum", upload_sh)
         self.assertIn("HyperUR/super.img", upload_sh)
 
         gitattrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
@@ -145,6 +150,48 @@ class TestRepoAndShellScripts(unittest.TestCase):
         bat_bytes = (REPO_ROOT / "bin" / "flash" / "UR_Flashing_Tool_Windows.bat").read_bytes()
         self.assertIn(b"\r\n", bat_bytes)
         self.assertIsNone(re.search(rb"(?<!\r)\n", bat_bytes), "UR_Flashing_Tool_Windows.bat must use CRLF")
+
+    def test_upload_rom_filename_format_and_android_fallback(self) -> None:
+        bash = _find_bash()
+        self.assertIsNotNone(bash, "bash executable not found")
+        script = r'''
+set -euo pipefail
+resolve_name() {
+    local device_code="$1"
+    local base_rom_code="$2"
+    local android_ver="$3"
+    local current_date="$4"
+    android_ver="${android_ver%.0}"
+    if [[ -z "$android_ver" && "$base_rom_code" =~ \.([A-Z])[A-Z]{6}$ ]]; then
+        case "${BASH_REMATCH[1]}" in
+            W) android_ver="16" ;;
+            V) android_ver="15" ;;
+            U) android_ver="14" ;;
+            T) android_ver="13" ;;
+            S) android_ver="12" ;;
+            R) android_ver="11" ;;
+        esac
+    fi
+    [[ -z "$android_ver" ]] && android_ver="Unknown"
+    echo "HyperUR_${device_code}_${base_rom_code}_${android_ver}_${current_date}.zip"
+}
+resolve_name "AURORA" "OS3.0.308.0.WNACNXM" "16" "06122026"
+resolve_name "AURORA" "OS3.0.308.0.WNACNXM" "16.0" "06122026"
+resolve_name "AURORA" "OS3.0.308.0.WNACNXM" "" "06122026"
+resolve_name "FUXI" "OS2.0.215.0.VMCCNXM" "" "06122026"
+'''
+        proc = subprocess.run([bash, "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertEqual(
+            lines,
+            [
+                "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_06122026.zip",
+                "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_06122026.zip",
+                "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_06122026.zip",
+                "HyperUR_FUXI_OS2.0.215.0.VMCCNXM_15_06122026.zip",
+            ],
+        )
 
 
 if __name__ == "__main__":

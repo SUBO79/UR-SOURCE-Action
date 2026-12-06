@@ -1,5 +1,6 @@
 import os
 import pickle
+import re
 import sys
 import argparse
 from googleapiclient.discovery import build
@@ -69,18 +70,30 @@ def delete_similar_files(service, folder_id, new_file_name, threshold=0.8):
         query = f"'{folder_id}' in parents and trashed=false"
         results = service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
         files = results.get('files', [])
-        
+
+        dated_match = re.match(r"^(HyperUR_.+_)(\d{8})(\.[zZ][iI][pP])$", new_file_name)
+        if dated_match:
+            prefix = dated_match.group(1)
+            same_build_re = re.compile(re.escape(prefix) + r"\d{8}\.[zZ][iI][pP]$")
+            for f in files:
+                fname = f.get('name') or ''
+                if fname == new_file_name or same_build_re.fullmatch(fname):
+                    print(f"Found older build '{fname}' for same ROM version. Deleting...")
+                    service.files().delete(fileId=f.get('id')).execute()
+                    print(f"Deleted {fname} successfully.")
+            return
+
         parts = new_file_name.split('_')
         if len(parts) < 2:
             return
-            
+
         build_type_suffix = '_' + parts[-1]
-        
+
         for f in files:
             fname = f.get('name')
             if not fname.endswith(build_type_suffix):
                 continue
-                
+
             ratio = difflib.SequenceMatcher(None, new_file_name, fname).ratio()
             if ratio > threshold:
                 print(f"Found older build '{fname}' with same build type (similarity: {ratio:.2f}). Deleting...")

@@ -37,15 +37,34 @@ if [[ "${1:-}" == "setup" ]]; then
 fi
 
 base_rom_code=$(cat "$work_dir/bin/ddevice/base_rom_code.txt" 2>/dev/null || echo "Unknown")
+if [[ -z "$base_rom_code" || "$base_rom_code" == "Unknown" ]]; then
+    base_rom_code=$(cat "$work_dir/bin/ddevice/rom_code.txt" 2>/dev/null || echo "Unknown")
+fi
 rom_os=$(cat "$work_dir/bin/ddevice/rom_os.txt" 2>/dev/null || echo "HyperOS")
 device_code=$(cat "$work_dir/bin/ddevice/device_code.txt" 2>/dev/null || echo "Unknown")
-polyxver="$(cat "$work_dir/Version" 2>/dev/null || echo '1.0')"
-
-if [[ $(git branch --show-current 2>/dev/null || echo "main") == "beta" ]]; then
-    status="Development"
-else
-    status="Official"
+if [[ -z "$device_code" || "$device_code" == "Unknown" || "$device_code" == "YourDevice" ]]; then
+    device_code=$(cat "$work_dir/bin/ddevice/device.txt" 2>/dev/null || echo "$device_code")
 fi
+
+android_ver=$(tr -d '\r\n ' < "$work_dir/bin/ddevice/android_ver.txt" 2>/dev/null || true)
+if [[ -z "$android_ver" ]]; then
+    android_ver=$(tr -d '\r\n ' < "$work_dir/bin/ddevice/androidver.txt" 2>/dev/null || true)
+fi
+if [[ -z "$android_ver" && -f "$work_dir/build/rom/HyperUR_firmware.txt" ]]; then
+    android_ver=$(grep '^Android release=' "$work_dir/build/rom/HyperUR_firmware.txt" | head -n 1 | cut -d '=' -f 2 | tr -d '\r\n ' || true)
+fi
+android_ver="${android_ver%.0}"
+if [[ -z "$android_ver" && "$base_rom_code" =~ \.([A-Z])[A-Z]{6}$ ]]; then
+    case "${BASH_REMATCH[1]}" in
+        W) android_ver="16" ;;
+        V) android_ver="15" ;;
+        U) android_ver="14" ;;
+        T) android_ver="13" ;;
+        S) android_ver="12" ;;
+        R) android_ver="11" ;;
+    esac
+fi
+[[ -z "$android_ver" ]] && android_ver="Unknown"
 
 if [[ "$rom_os" == "MIUI" ]]; then
     os_type="MIUI"
@@ -72,19 +91,15 @@ if [[ ! -d "$stage_dir" || ! -f "$stage_dir/HyperUR/super.img" ]]; then
 fi
 
 mkdir -p "$work_dir/out"
-raw_zip="$work_dir/out/${os_type}_${device_code}_${base_rom_code}.zip"
-rm -f "$raw_zip"
+final_name="HyperUR_${device_code}_${base_rom_code}_${android_ver}_${current_date}.zip"
+output_file="$work_dir/out/${final_name}"
+rm -f "$output_file"
 
-repack "Zipping flashable ROM package from $stage_dir"
+repack "Zipping flashable ROM package from $stage_dir -> $final_name"
 find "$stage_dir" -exec touch -t 200901010000.00 {} + 2>/dev/null || true
 pushd "$stage_dir" >/dev/null || exit 1
-zip -r -X "$raw_zip" ./*
+zip -r -X "$output_file" ./*
 popd >/dev/null || exit 1
-
-hash=$(md5sum "$raw_zip" | head -c 5)
-final_name="HyperUR_${polyxver}_${device_code}_${base_rom_code}_${hash}_${status}_${current_date}_${build_type}.zip"
-output_file="$work_dir/out/${final_name}"
-mv "$raw_zip" "$output_file"
 
 echo "$final_name" > "$work_dir/bin/ddevice/output_zip.txt"
 repack "Build completed: $output_file"
@@ -119,4 +134,4 @@ else
     rm -rf "$work_dir/build"
 fi
 
-upload "HyperUR ${os_type}_${polyxver} (${build_type}) for ${device_code} finished!"
+upload "HyperUR ${final_name} (${build_type}) for ${device_code} finished!"

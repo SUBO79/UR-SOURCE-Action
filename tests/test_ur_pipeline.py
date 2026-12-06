@@ -918,6 +918,65 @@ class TestUrPipeline(unittest.TestCase):
             self.assertEqual(cnt_global, 0)
             self.assertFalse((w_global / "product" / "fonts").exists())
 
+    def test_sync_ddevice_metadata_writes_normalized_android_ver(self) -> None:
+        from scripts.ur_pipeline import sync_ddevice_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sync_ddevice_metadata(
+                {
+                    "device": "aurora",
+                    "mi_incremental": "OS3.0.308.0.WNACNXM",
+                    "android_release": "16.0",
+                },
+                repo_root=root,
+            )
+            ddir = root / "bin" / "ddevice"
+            self.assertEqual((ddir / "device.txt").read_text(encoding="utf-8").strip(), "AURORA")
+            self.assertEqual((ddir / "rom_code.txt").read_text(encoding="utf-8").strip(), "OS3.0.308.0.WNACNXM")
+            self.assertEqual((ddir / "android_ver.txt").read_text(encoding="utf-8").strip(), "16")
+            self.assertEqual((ddir / "androidver.txt").read_text(encoding="utf-8").strip(), "16")
+
+    def test_upload_rom_api_delete_similar_files_preserves_different_rom_versions(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        stubs = {}
+        for mod_name in (
+            "googleapiclient",
+            "googleapiclient.discovery",
+            "googleapiclient.http",
+            "google",
+            "google.auth",
+            "google.auth.transport",
+            "google.auth.transport.requests",
+        ):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = MagicMock()
+
+        with patch.dict(sys.modules, stubs):
+            import upload_rom_api
+
+            deleted_ids: list[str] = []
+            service = MagicMock()
+            service.files.return_value.list.return_value.execute.return_value = {
+                "files": [
+                    {"id": "1", "name": "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_05122026.zip"},
+                    {"id": "2", "name": "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_06122026.zip"},
+                    {"id": "3", "name": "HyperUR_AURORA_OS3.0.309.0.WNACNXM_16_06122026.zip"},
+                    {"id": "4", "name": "HyperUR_AURORA_OS3.0.307.0.WNACNXM_16_01122026.zip"},
+                ]
+            }
+            service.files.return_value.delete.side_effect = (
+                lambda fileId: deleted_ids.append(fileId) or MagicMock()
+            )
+
+            upload_rom_api.delete_similar_files(
+                service,
+                "folder123",
+                "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_06122026.zip",
+            )
+            self.assertEqual(deleted_ids, ["1", "2"])
+
 
 if __name__ == "__main__":
     unittest.main()
