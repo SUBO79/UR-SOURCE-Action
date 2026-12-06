@@ -1,0 +1,4956 @@
+#!/usr/bin/env python3
+"""Headless UR-SOURCE APK mods (MiuiSystemUI, Settings, PowerKeeper, Provision).
+
+Extracted from UR-SOURCE/src/tkui/tool.py with fail-fast APKEditor checks,
+staging cleanup, and zero tkinter / GUI dependencies.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+# <repo_root> = three levels above src/core/apk_mods.py
+cwd_path = str(Path(__file__).resolve().parent.parent.parent)
+
+
+# --- Notification & shared smali helpers from UR-SOURCE/src/tkui/tool.py ---
+
+_UR_BUILD_SMALI_SRC = ("bin", "notification", "Build.smali")
+
+_UR_PATTERN_IS_INTL = re.compile(
+    r'(sget-boolean\s+)([vp][0-9]+),\s+Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z'
+)
+
+
+def _ur_resolve_build_smali_src():
+    """Return path to ``bin/notification/Build.smali`` across known base roots, or None."""
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], *_UR_BUILD_SMALI_SRC))
+    _here = os.path.abspath(__file__)
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(_here)), *_UR_BUILD_SMALI_SRC))
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(_here))), *_UR_BUILD_SMALI_SRC))
+    return next((p for p in candidates if os.path.isfile(p)), None)
+
+
+def _ur_patch_smali_file(file_path):
+    """Apply the patcher.sh replacements to one smali file.
+
+    Mirrors the three ``sed`` calls used by patch_miuisv / patch_miuifw /
+    patch_powerkeeper:
+      * IS_INTERNATIONAL_BUILD -> Lmiui/hyperur/Build;->IS_UR_BUILD
+      * ro.product.mod_device  -> ro.product.ur_device
+      * "CN"                   -> "UR"
+
+    Returns ``(intl_count, mod_dev_count, cn_count)``, or ``None`` when unchanged.
+    """
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+        original = fh.read()
+
+    mod_dev_count = original.count("ro.product.mod_device")
+    cn_count = original.count('"CN"')
+    content, intl_count = _UR_PATTERN_IS_INTL.subn(
+        r'\1\2, Lmiui/hyperur/Build;->IS_UR_BUILD:Z', original
+    )
+    content = content.replace("ro.product.mod_device", "ro.product.ur_device")
+    content = content.replace('"CN"', '"UR"')
+
+    if content == original:
+        return None
+    with open(file_path, "w", encoding="utf-8", errors="ignore", newline="") as fh:
+        fh.write(content)
+    return (intl_count, mod_dev_count, cn_count)
+
+
+def _ur_resolve_smali(dex_dirs, rel_path):
+    """Return every existing ``<dex_dir>/<rel_path>`` (bash ``smali*/rel`` glob)."""
+    parts = rel_path.split("/")
+    return [
+        os.path.join(d, *parts)
+        for d in dex_dirs
+        if os.path.isfile(os.path.join(d, *parts))
+    ]
+
+
+_UR_PATTERN_IS_INTL_SYSTEMUI = re.compile(
+    r'(sget-boolean\s+)([vp][0-9]+),\s+'
+    r'L(?:miui/os/Build|com/miui/utils/configs/MiuiConfigs);->IS_INTERNATIONAL_BUILD:Z'
+)
+
+
+def _ur_patch_systemui_smali_file(file_path):
+    """Apply the patch_systemui replacements (bin/patcher.sh) to one smali file.
+
+    Only rewrites IS_INTERNATIONAL_BUILD reads, from both
+    ``Lmiui/os/Build;`` and ``Lcom/miui/utils/configs/MiuiConfigs;``, to
+    ``Lmiui/hyperur/Build;->IS_UR_BUILD``. Unlike the other targets it does
+    not touch ``ro.product.mod_device`` or ``"CN"``.
+
+    Returns the number of references replaced, or ``None`` when unchanged.
+    """
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+        original = fh.read()
+
+    content, intl_count = _UR_PATTERN_IS_INTL_SYSTEMUI.subn(
+        r'\1\2, Lmiui/hyperur/Build;->IS_UR_BUILD:Z', original
+    )
+    if intl_count == 0:
+        return None
+    with open(file_path, "w", encoding="utf-8", errors="ignore", newline="") as fh:
+        fh.write(content)
+    return intl_count
+
+
+def _ur_patch_smali_tree(dex_dirs, rel_paths, label, patch_fn=None):
+    """Patch ``rel_paths`` across ``dex_dirs``. Returns (files, lines) patched.
+
+    ``patch_fn`` defaults to :func:`_ur_patch_smali_file`.
+    """
+    if patch_fn is None:
+        patch_fn = _ur_patch_smali_file
+    total_files = 0
+    total_lines = 0
+    for rel in rel_paths:
+        matches = _ur_resolve_smali(dex_dirs, rel)
+        if not matches:
+            print(f"[WARN] {label}: not found {rel}")
+            continue
+        for path in matches:
+            try:
+                result = patch_fn(path)
+            except Exception as exc:
+                print(f"[ERROR] {label}: failed {rel}: {exc}")
+                continue
+            if result is None:
+                print(f"[SKIP] {label}: no changes in {rel}")
+            elif isinstance(result, tuple):
+                intl_count, mod_dev_count, cn_count = result
+                total_files += 1
+                total_lines += intl_count
+                print(
+                    f"[OK] {label}: patched {rel} "
+                    f"(intl={intl_count}, mod_device={mod_dev_count}, CN={cn_count})"
+                )
+            else:
+                total_files += 1
+                total_lines += result
+                print(f"[OK] {label}: patched {rel} ({result} IS_INTERNATIONAL_BUILD)")
+    return total_files, total_lines
+
+
+def _ur_copy_build_smali(dest_dex_dir, label):
+    """Copy ``bin/notification/Build.smali`` -> ``<dest_dex_dir>/miui/hyperur/Build.smali``."""
+    src = _ur_resolve_build_smali_src()
+    if src is None:
+        print(f"[ERROR] {label}: source not found bin/notification/Build.smali")
+        return False
+    if not os.path.isdir(dest_dex_dir):
+        print(f"[ERROR] {label}: dex dir not found {dest_dex_dir}")
+        return False
+    dest_dir = os.path.join(dest_dex_dir, "miui", "hyperur")
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        shutil.copy2(src, os.path.join(dest_dir, "Build.smali"))
+        print(f"[OK] {label}: copied Build.smali -> {dest_dir}")
+        return True
+    except Exception as exc:
+        print(f"[ERROR] {label}: failed to copy Build.smali -> {dest_dir}: {exc}")
+        return False
+
+
+def _ur_dex_dirs(root, pattern):
+    """Sorted ``smali*`` dex directories under ``root`` matching ``pattern``."""
+    return sorted(
+        d for d in glob.glob(os.path.join(root, pattern)) if os.path.isdir(d)
+    )
+
+
+# Relative class paths taken from patch_powerkeeper in bin/patcher.sh
+_UR_POWERKEEPER_CLASSES = (
+    "com/miui/powerkeeper/batterylife/BatteryLifeChecker.smali",
+    "com/miui/powerkeeper/batterylife/ProcCpuinfoManager.smali",
+    "com/miui/powerkeeper/batterylife/ProcCpuTimeInStateManager.smali",
+    "com/miui/powerkeeper/batterylife/ProcScreenPowerManager.smali",
+    "com/miui/powerkeeper/cloudcontrol/CloudUpdateHideMode.smali",
+    "com/miui/powerkeeper/cloudcontrol/CloudUpdateReceiver.smali",
+    "com/miui/powerkeeper/cloudcontrol/LocalUpdateUtils.smali",
+    "com/miui/powerkeeper/controller/DeviceIdleController$1.smali",
+    "com/miui/powerkeeper/controller/DeviceIdleController$2.smali",
+    "com/miui/powerkeeper/customerpower/CustomerPowerCheck.smali",
+    "com/miui/powerkeeper/dfs/UsageAppTracker.smali",
+    "com/miui/powerkeeper/feedbackcontrol/ThermalLogUploader.smali",
+    "com/miui/powerkeeper/feedbackcontrol/ThermalManager.smali",
+    "com/miui/powerkeeper/millet/MilletConfig.smali",
+    "com/miui/powerkeeper/perfengine/PeGameController.smali",
+    "com/miui/powerkeeper/powerchecker/PowerCheckerCloudPolicy.smali",
+    "com/miui/powerkeeper/statemachine/DebugLabelSetting.smali",
+    "com/miui/powerkeeper/statemachine/DisplayFrameSetting.smali",
+    "com/miui/powerkeeper/statemachine/PadSleepModeController.smali",
+    "com/miui/powerkeeper/statemachine/PadSleepModeController$SleepHandler.smali",
+    "com/miui/powerkeeper/statemachine/PhoneSleepModeController.smali",
+    "com/miui/powerkeeper/statemachine/PhoneSleepModeController$SleepHandler.smali",
+    "com/miui/powerkeeper/statemachine/ThermalIECHandler.smali",
+    "com/miui/powerkeeper/thermalcollector/event/BaseEvent.smali",
+    "com/miui/powerkeeper/tracker/TrackerManager$PrivacyPolicy.smali",
+    "com/miui/powerkeeper/unionpower/powerseg/PSUtils.smali",
+    "com/miui/powerkeeper/unionpower/utils/UnionPowerConfig.smali",
+    "com/miui/powerkeeper/utils/ExtraVideoScenarioUtils.smali",
+    "com/miui/powerkeeper/utils/GmsObserver.smali",
+    "com/miui/powerkeeper/utils/Utils.smali",
+    "com/miui/powerkeeper/PowerKeeperApplication.smali",
+    "com/ot/pubsub/util/m.smali",
+    "com/xiaomi/channel/commonutils/android/MIUIUtils.smali",
+    "com/xiaomi/channel/commonutils/network/Network.smali",
+    "com/xiaomi/onetrack/util/DeviceUtil.smali",
+    "com/xiaomi/onetrack/util/q.smali",
+    "com/xiaomi/onetrack/util/x.smali",
+    "com/xiaomi/push/service/XMPushService.smali",
+    "e/e.smali",
+    "f/c.smali",
+    "miui/payment/PaymentManager.smali",
+    "miui/provider/ExtraNetwork.smali",
+    "miui/theme/ThemeManagerHelper.smali",
+    "miui/yellowpage/HostManager.smali",
+    "miui/yellowpage/YellowPageUtils.smali",
+    "q/o.smali",
+    "x/j.smali",
+    "o/d.smali",
+    "v/j.smali",
+)
+
+
+def _handle_fix_notification_powerkeeper(work_dir, settings=None):
+    """Port of patch_powerkeeper (bin/patcher.sh) for PowerKeeper.apk.
+
+    Routed by :data:`_powerkeeper_handlers` after
+    :func:`export_and_decompile_powerkeeper` has decompiled PowerKeeper.apk
+    into ``<work_dir>/PowerKeeper_apk_src`` (APKEditor layout:
+    ``smali/classes*/...``).
+
+    * Patches the PowerKeeper class list (IS_INTERNATIONAL_BUILD -> IS_UR_BUILD,
+      mod_device -> ur_device, "CN" -> "UR").
+    * Copies ``bin/notification/Build.smali`` into
+      ``smali/classes/miui/hyperur/`` so ``Lmiui/hyperur/Build;`` resolves.
+    """
+    print("\n[fix_notification_powerkeeper]")
+
+    if _ur_resolve_build_smali_src() is None:
+        print("\n[ERROR] fix_notification_powerkeeper: không tìm thấy bin/notification/Build.smali - hủy patch")
+        return
+
+    apk_src_dir = os.path.join(work_dir, "PowerKeeper_apk_src")
+    smali_root = os.path.join(apk_src_dir, "smali")
+    if not os.path.isdir(smali_root):
+        print(
+            f"\n[ERROR] Không tìm thấy thư mục source {smali_root}. "
+            f"Hãy chạy export + decompile PowerKeeper trước"
+        )
+        return
+
+    label = "PowerKeeper"
+    dex_dirs = _ur_dex_dirs(smali_root, "classes*")
+    if not dex_dirs:
+        print(f"\n[WARN] {label}: không tìm thấy thư mục classes* trong {smali_root}")
+        return
+    total_files, total_lines = _ur_patch_smali_tree(dex_dirs, _UR_POWERKEEPER_CLASSES, label)
+    _ur_copy_build_smali(dex_dirs[0], label)
+
+    print(f"\n[OK] Done. Files: {total_files}, IS_INTERNATIONAL_BUILD refs: {total_lines}")
+
+
+# Relative class paths taken from patch_systemui in bin/patcher.sh
+_UR_SYSTEMUI_CLASSES = (
+    "com/android/systemui/statusbar/notification/utils/NotificationUtil.smali",
+    "com/android/systemui/MiuiOperatorCustomizedPolicy.smali",
+    "com/miui/systemui/notification/MiuiBaseNotifUtil.smali",
+    "com/miui/systemui/notification/NotificationSettingsManager.smali",
+    "com/android/systemui/statusbar/policy/MiuiCarrierTextController.smali",
+    "com/android/systemui/statusbar/pipeline/mobile/ui/viewmodel/"
+    "MiuiCellularIconVM$special$$inlined$combine$1$3.smali",
+    "com/android/systemui/statusbar/pipeline/mobile/ui/binder/"
+    "MiuiMobileIconBinder$bind$1$1$10.smali",
+    "com/android/systemui/statusbar/pipeline/mobile/ui/binder/"
+    "MiuiMobileIconBinder$bind$1$1.smali",
+)
+
+
+def _handle_fix_notification_systemui(work_dir, settings=None):
+    """Port of patch_systemui (bin/patcher.sh) for MiuiSystemUI.apk.
+
+    Routed by :data:`_systemui_handlers` after
+    :func:`export_and_decompile_miui_systemui` has decompiled MiuiSystemUI.apk
+    into ``<work_dir>/MiuiSystemUI_apk_src`` (APKEditor layout:
+    ``smali/classes*/...``).
+
+    * Rewrites IS_INTERNATIONAL_BUILD reads (``Lmiui/os/Build;`` and
+      ``Lcom/miui/utils/configs/MiuiConfigs;``) to
+      ``Lmiui/hyperur/Build;->IS_UR_BUILD``.
+    * Copies ``bin/notification/Build.smali`` into
+      ``smali/classes/miui/hyperur/`` so ``Lmiui/hyperur/Build;`` resolves
+      even when miui-framework is not patched.
+    """
+    print("\n[fix_notification_systemui]")
+
+    if _ur_resolve_build_smali_src() is None:
+        print("\n[ERROR] fix_notification_systemui: không tìm thấy bin/notification/Build.smali - hủy patch")
+        return
+
+    apk_src_dir = os.path.join(work_dir, "MiuiSystemUI_apk_src")
+    smali_root = os.path.join(apk_src_dir, "smali")
+    if not os.path.isdir(smali_root):
+        print(
+            f"\n[ERROR] Không tìm thấy thư mục source {smali_root}. "
+            f"Hãy chạy export + decompile MiuiSystemUI trước"
+        )
+        return
+
+    label = "SystemUI"
+    dex_dirs = _ur_dex_dirs(smali_root, "classes*")
+    if not dex_dirs:
+        print(f"\n[WARN] {label}: không tìm thấy thư mục classes* trong {smali_root}")
+        return
+    total_files, total_lines = _ur_patch_smali_tree(
+        dex_dirs, _UR_SYSTEMUI_CLASSES, label, patch_fn=_ur_patch_systemui_smali_file
+    )
+    _ur_copy_build_smali(dex_dirs[0], label)
+
+    print(f"\n[OK] Done. Files: {total_files}, IS_INTERNATIONAL_BUILD refs: {total_lines}")
+
+
+
+# --- Build prop & smali lookup helpers ---
+
+def _get_build_prop_value(work: str, key: str) -> str | None:
+    """Walk every ``build.prop`` under ``work`` and return the first
+    non-empty value for ``key=`` (case-sensitive on Android, but we also
+    try a case-insensitive fallback so author typos in the source ROM
+    don't trip the lookup).
+
+    Returns ``None`` if nothing matches. Skips the common ``.*`` system
+    partitions that are actually sparse images (their build.prop values
+    come from the same source anyway).
+    """
+    if not work or not key:
+        return None
+    key_eq = f'{key}='
+    key_eq_lc = f'{key.lower()}='
+    candidates = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(work):
+            for fn in filenames:
+                if fn == 'build.prop':
+                    candidates.append(os.path.join(dirpath, fn))
+    except OSError:
+        return None
+    # Sort: prefer ``<work>/<partition>/build.prop`` (top-level
+    # candidates) before any deep subtree matches. This mirrors how
+    # Android itself reads properties at boot — the canonical
+    # ``system/build.prop`` is always loaded first.
+    candidates.sort(key=lambda p: (p.count(os.sep), p))
+
+    for path in candidates:
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    if line.startswith(key_eq):
+                        val = line[len(key_eq):].strip()
+                        if val:
+                            return val
+                    if line.startswith(key_eq_lc):
+                        val = line[len(key_eq_lc):].strip()
+                        if val:
+                            return val
+        except OSError:
+            # A single unreadable build.prop must not abort the whole
+            # walk — try the next candidate.
+            continue
+    return None
+
+
+def _get_android_release(work: str) -> str | None:
+    """Return the Android release version as a digit-only string
+    (e.g. ``"15"``), stripping any leading ``A``/``a``. ``None`` if
+    missing.
+    """
+    raw = _get_build_prop_value(work, 'ro.system.build.version.release')
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    if raw[:1] in ('A', 'a'):
+        raw = raw[1:]
+    return raw or None
+
+
+def tk_get_android_major(work: str) -> int | None:
+    """Wrapper that returns the Android major version as ``int`` (or
+    ``None`` if the value is not parseable). Used by callers that need
+    to switch behaviour on Android 14 vs 15+.
+    """
+    rel = _get_android_release(work)
+    if not rel:
+        return None
+    digits = ''
+    for ch in rel:
+        if ch.isdigit():
+            digits += ch
+        else:
+            break
+    if not digits:
+        return None
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
+def _find_smali(root_dir, filename):
+    """Locate ``filename`` anywhere under ``root_dir``.
+
+    Returns the absolute path string or ``None`` if not found. Walks every
+    ``smali_classes*`` subtree so callers do not need to know which dex the
+    class was packed into.
+    """
+    if not root_dir or not filename or not os.path.isdir(root_dir):
+        return None
+    for dirpath, _dirnames, filenames in os.walk(root_dir):
+        if filename in filenames:
+            return os.path.join(dirpath, filename)
+    return None
+
+
+# --- MiuiSystemUI, Settings, PowerKeeper, Provision mod pipelines ---
+
+def read_sdk(project_dir: str) -> int:
+    """Đọc toàn bộ build.prop trong project_dir để tìm ro.system.build.version.sdk
+    
+    Args:
+        project_dir: Thư mục project chứa các partition đã giải nén
+        
+    Returns:
+        Giá trị SDK integer (ví dụ: 34, 35), mặc định 35 nếu không tìm thấy
+    """
+    import glob
+    
+    # Tìm tất cả file build.prop trong project
+    build_prop_pattern = os.path.join(project_dir, "**", "build.prop")
+    build_prop_files = glob.glob(build_prop_pattern, recursive=True)
+    
+    if not build_prop_files:
+        print("\n[WARN] Không tìm thấy file build.prop nào, sử dụng SDK mặc định: 35")
+        return 35
+    
+    # Đọc từng file build.prop để tìm ro.system.build.version.sdk
+    for build_prop_path in build_prop_files:
+        try:
+            with open(build_prop_path, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('ro.system.build.version.sdk='):
+                        sdk_value = line.split('=', 1)[1].strip()
+                        try:
+                            sdk_int = int(sdk_value)
+                            print(f"\n[OK] Đã tìm thấy SDK version: {sdk_int} từ {build_prop_path}")
+                            return sdk_int
+                        except ValueError:
+                            print(f"\n[WARN] Giá trị SDK không hợp lệ: {sdk_value}")
+                            continue
+        except Exception as exc:
+            print(f"\n[WARN] Lỗi khi đọc {build_prop_path}: {exc}")
+            continue
+    
+    print("\n[WARN] Không tìm thấy ro.system.build.version.sdk, sử dụng SDK mặc định: 35")
+    return 35
+
+
+def export_and_decompile_miui_systemui(project_dir: str, work_dir: str = None) -> None:
+    """Export MiuiSystemUI.apk from system_ext partition and decompile it.
+    
+    Args:
+        project_dir: Project root directory
+        work_dir: Working directory (defaults to project_dir if None)
+    """
+    import glob
+    import subprocess
+    
+    # Constants
+    MIUI_SYSTEM_UI_APK_NAME = "MiuiSystemUI.apk"
+    MIUI_SYSTEM_UI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    REDIVISION_JAR_NAME = "redivision.jar"
+    REDIVISION_APK_NAME = "MiuiSystemUI_redivision.apk"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir)
+    
+    dest_dir = work_dir or project_dir
+    
+    # Resolve system_ext partition root
+    system_ext_direct = os.path.join(project_dir, "system_ext")
+    system_ext_nested = os.path.join(system_ext_direct, "system_ext")
+    
+    if os.path.isdir(system_ext_nested):
+        system_ext_root = system_ext_nested
+    elif os.path.isdir(system_ext_direct):
+        system_ext_root = system_ext_direct
+    else:
+        print("\n[ERROR] Không tìm thấy partition system_ext để xử lý MiuiSystemUI.apk")
+        return
+    
+    # Find MiuiSystemUI.apk
+    apk_pattern = os.path.join(system_ext_root, "**", MIUI_SYSTEM_UI_APK_NAME)
+    apk_candidates = sorted(glob.glob(apk_pattern, recursive=True))
+    
+    if not apk_candidates:
+        print("\n[ERROR] Không tìm thấy MiuiSystemUI.apk trong system_ext sau khi unpack")
+        return
+    
+    src_apk = apk_candidates[0]
+    dest_apk = os.path.join(dest_dir, MIUI_SYSTEM_UI_APK_NAME)
+    dest_apk_src = os.path.join(dest_dir, MIUI_SYSTEM_UI_SRC_DIR_NAME)
+    apk_editor_src = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    apk_editor_dst = os.path.join(dest_dir, APK_EDITOR_JAR_NAME)
+    redivision_src = os.path.join(cwd_path, 'bin', 'redivision', REDIVISION_JAR_NAME)
+    redivision_dst = os.path.join(dest_dir, REDIVISION_JAR_NAME)
+    redivision_apk = os.path.join(dest_dir, REDIVISION_APK_NAME)
+    
+    print(f"\n[OK] Tìm thấy {MIUI_SYSTEM_UI_APK_NAME}: {src_apk}")
+    
+    # Copy APK to work directory
+    try:
+        if os.path.exists(dest_apk):
+            os.remove(dest_apk)
+        shutil.copy2(src_apk, dest_apk)
+        print(f"\n[OK] Đã xuất {MIUI_SYSTEM_UI_APK_NAME} -> {dest_apk}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi xuất {MIUI_SYSTEM_UI_APK_NAME}: {exc}")
+        return
+    
+    # Copy APKEditor.jar
+    if not os.path.isfile(apk_editor_src):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_src}")
+        return
+    
+    try:
+        if os.path.exists(apk_editor_dst):
+            os.remove(apk_editor_dst)
+        shutil.copy2(apk_editor_src, apk_editor_dst)
+        print(f"\n[OK] Đã copy {APK_EDITOR_JAR_NAME} -> {apk_editor_dst}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {APK_EDITOR_JAR_NAME}: {exc}")
+        return
+    
+    # Copy redivision.jar
+    redivision_ready = False
+    if not os.path.isfile(redivision_src):
+        print(f"\n[WARN] Không tìm thấy {REDIVISION_JAR_NAME} tại {redivision_src}")
+    else:
+        try:
+            if os.path.exists(redivision_dst):
+                os.remove(redivision_dst)
+            shutil.copy2(redivision_src, redivision_dst)
+            redivision_ready = True
+            print(f"\n[OK] Đã copy {REDIVISION_JAR_NAME} -> {redivision_dst}")
+        except Exception as exc:
+            print(f"\n[WARN] Lỗi khi copy {REDIVISION_JAR_NAME}: {exc}")
+
+    # Detect OS3 + Android 15 (run DEX redivision before decompile)
+    miui_ver_raw = _get_build_prop_value(project_dir, 'ro.mi.os.version.incremental')
+    if not miui_ver_raw:
+        miui_ver_raw = _get_build_prop_value(project_dir, 'ro.miui.ui.version.name')
+    os_key = ''
+    if miui_ver_raw:
+        u = str(miui_ver_raw).strip().upper()
+        if u.startswith('OS') and len(u) > 2 and u[2].isdigit():
+            os_key = 'OS' + u[2]
+        elif u.startswith('OS.') and len(u) > 3 and u[3].isdigit():
+            os_key = 'OS' + u[3]
+
+    android_major = tk_get_android_major(project_dir)
+    is_a15 = (android_major == 15) if android_major is not None else (APK_EDITOR_FRAMEWORK_VERSION == 35)
+    is_os3_a15 = (os_key == 'OS3') and is_a15
+
+    if is_os3_a15:
+        if not redivision_ready or not os.path.isfile(redivision_dst):
+            print(f"\n[ERROR] ROM là OS3 A15 nhưng không tìm thấy {REDIVISION_JAR_NAME} tại {redivision_src}")
+            return
+        try:
+            if os.path.exists(redivision_apk):
+                os.remove(redivision_apk)
+            cmd_rediv = [
+                "java",
+                "-jar",
+                REDIVISION_JAR_NAME,
+                MIUI_SYSTEM_UI_APK_NAME,
+            ]
+            print(f"\n[OK] Phát hiện ROM OS3 A15, đang chạy {REDIVISION_JAR_NAME} {MIUI_SYSTEM_UI_APK_NAME} ...")
+            rediv_result = subprocess.run(cmd_rediv, capture_output=True, text=True, cwd=dest_dir)
+            if rediv_result.stdout and rediv_result.stdout.strip():
+                print(rediv_result.stdout.strip())
+            if rediv_result.returncode != 0 or not os.path.isfile(redivision_apk):
+                err = (rediv_result.stderr or rediv_result.stdout or "").strip()
+                if err:
+                    print(f"\n[ERROR] Lỗi khi chạy {REDIVISION_JAR_NAME}: {err}")
+                else:
+                    print(f"\n[ERROR] Lỗi khi chạy {REDIVISION_JAR_NAME} (exit code {rediv_result.returncode})")
+                return
+            os.remove(dest_apk)
+            os.replace(redivision_apk, dest_apk)
+            print(f"\n[OK] Đã thay thế {MIUI_SYSTEM_UI_APK_NAME} bằng {REDIVISION_APK_NAME}")
+        except FileNotFoundError:
+            print(f"\n[ERROR] Không tìm thấy Java để chạy {REDIVISION_JAR_NAME}")
+            return
+        except Exception as exc:
+            print(f"\n[ERROR] Lỗi khi chạy {REDIVISION_JAR_NAME}: {exc}")
+            return
+
+    # Decompile APK
+    try:
+        if os.path.exists(dest_apk_src):
+            shutil.rmtree(dest_apk_src)
+        
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_dst,
+            "d",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            dest_apk,
+            "-o",
+            dest_apk_src,
+        ]
+        print(f"\n[OK] Đang decompile {MIUI_SYSTEM_UI_APK_NAME} -> {dest_apk_src} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=dest_dir)
+        
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"\n[ERROR] Lỗi khi decompile {MIUI_SYSTEM_UI_APK_NAME}: {err}")
+            else:
+                print(f"\n[ERROR] Lỗi khi decompile {MIUI_SYSTEM_UI_APK_NAME} (exit code {result.returncode})")
+            return
+        
+        if os.path.isdir(dest_apk_src):
+            print(f"\n[OK] Đã decompile xong {MIUI_SYSTEM_UI_APK_NAME}")
+        else:
+            print(f"\n[WARN] Lệnh decompile đã chạy nhưng không tạo thư mục {dest_apk_src}")
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi decompile {MIUI_SYSTEM_UI_APK_NAME}: {exc}")
+
+def fix_recompile(output_dir: str) -> None:
+    """Fix @style/null -> @null in MiuiSystemUI styles.xml files.
+    
+    Args:
+        output_dir: Directory containing the decompiled MiuiSystemUI source
+    """
+    MIUI_SYSTEM_UI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    apk_src_dir = os.path.join(output_dir, MIUI_SYSTEM_UI_SRC_DIR_NAME)
+    
+    if not os.path.isdir(apk_src_dir):
+        print(f"    Bỏ qua fix recompile, không tìm thấy: {apk_src_dir}")
+        return
+    
+    targets = [
+        os.path.join(apk_src_dir, "resources", "package_1", "res", "values", "styles.xml"),
+        os.path.join(apk_src_dir, "resources", "package_1", "res", "values-night", "styles.xml"),
+    ]
+    
+    for path in targets:
+        if not os.path.isfile(path):
+            print(f"    Bỏ qua fix recompile, không tìm thấy: {path}")
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+            
+            count = content.count("@style/null")
+            if count == 0:
+                continue
+            
+            with open(path, 'w', encoding='utf-8', errors='ignore') as f:
+                f.write(content.replace("@style/null", "@null"))
+            
+            print(f"    Đã thay {count} '@style/null' -> '@null' trong {os.path.basename(path)}")
+        except Exception as exc:
+            print(f"    Lỗi khi sửa {path}: {exc}")
+
+
+def recompile_miui_systemui(output_dir: str, project_dir: str = None) -> bool:
+    """Recompile MiuiSystemUI.apk from decompiled source.
+    
+    Args:
+        output_dir: Directory containing the decompiled source
+        project_dir: Project directory to read SDK version (defaults to output_dir)
+        
+    Returns:
+        True if successful, False otherwise
+    """
+    import subprocess
+    
+    # Constants
+    MIUI_SYSTEM_UI_APK_NAME = "MiuiSystemUI.apk"
+    MIUI_SYSTEM_UI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir or output_dir)
+    
+    apk_src_dir = os.path.join(output_dir, MIUI_SYSTEM_UI_SRC_DIR_NAME)
+    output_apk = os.path.join(output_dir, MIUI_SYSTEM_UI_APK_NAME)
+    apk_editor_in_workdir = os.path.join(output_dir, APK_EDITOR_JAR_NAME)
+    
+    # Try to find APKEditor.jar in work directory first, then in bin/apktool
+    if os.path.isfile(apk_editor_in_workdir):
+        apk_editor_jar = apk_editor_in_workdir
+    else:
+        apk_editor_jar = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để build lại APK")
+        return False
+    
+    if not os.path.isfile(apk_editor_jar):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} để build lại APK")
+        return False
+    
+    try:
+        if os.path.exists(output_apk):
+            os.remove(output_apk)
+        
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_jar,
+            "b",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            apk_src_dir,
+            "-o",
+            output_apk,
+        ]
+        
+        print(f"\n[OK] Đang build lại {MIUI_SYSTEM_UI_APK_NAME} từ {apk_src_dir} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=output_dir)
+        
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"\n[ERROR] Lỗi khi build lại {MIUI_SYSTEM_UI_APK_NAME}: {err}")
+            else:
+                print(f"\n[ERROR] Lỗi khi build lại {MIUI_SYSTEM_UI_APK_NAME} (exit code {result.returncode})")
+            return False
+        
+        if not os.path.isfile(output_apk):
+            print(f"\n[ERROR] Build lại {MIUI_SYSTEM_UI_APK_NAME} thất bại: không tạo được file output")
+            return False
+        
+        print(f"\n[OK] Build lại thành công -> {output_apk}")
+        
+        # Clean up source directory with robust removal
+        try:
+            import stat
+            from pathlib import Path
+            
+            def del_rw(target: str) -> None:
+                try:
+                    os.chmod(target, stat.S_IWRITE)
+                except OSError:
+                    pass
+                os.remove(target)
+            
+            apk_src_path = Path(apk_src_dir)
+            if apk_src_path.exists():
+                shutil.rmtree(apk_src_path, onerror=lambda _, fn, __: del_rw(fn))
+                
+                # Fallback for Windows if still exists
+                if apk_src_path.exists() and os.name == "nt":
+                    import time
+                    time.sleep(0.5)
+                    try:
+                        subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", str(apk_src_path)], 
+                                     capture_output=True, timeout=10)
+                    except Exception:
+                        pass
+                
+                if not apk_src_path.exists():
+                    print(f"\n[OK] Đã xóa thư mục source tạm: {apk_src_dir}")
+                else:
+                    print(f"\n[WARN] Không xóa được thư mục source tạm: {apk_src_dir}")
+        except Exception as exc:
+            print(f"\n[WARN] Không xóa được thư mục source tạm: {apk_src_dir} - {exc}")
+        
+        return True
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi build lại {MIUI_SYSTEM_UI_APK_NAME}: {exc}")
+        return False
+
+
+def restore_recompiled_miui_systemui_to_project(project_dir: str, work_dir: str) -> bool:
+    """Restore recompiled MiuiSystemUI.apk back to system_ext partition.
+    
+    Args:
+        project_dir: Project root directory
+        work_dir: Working directory containing the rebuilt APK
+        
+    Returns:
+        True if successful, False otherwise
+    """
+    import glob
+    
+    MIUI_SYSTEM_UI_APK_NAME = "MiuiSystemUI.apk"
+    
+    rebuilt_apk = os.path.join(work_dir, MIUI_SYSTEM_UI_APK_NAME)
+    if not os.path.isfile(rebuilt_apk):
+        print(f"\n[ERROR] Không tìm thấy APK đã build lại tại {rebuilt_apk}")
+        return False
+    
+    # Resolve system_ext partition root
+    system_ext_direct = os.path.join(project_dir, "system_ext")
+    system_ext_nested = os.path.join(system_ext_direct, "system_ext")
+    
+    if os.path.isdir(system_ext_nested):
+        system_ext_root = system_ext_nested
+    elif os.path.isdir(system_ext_direct):
+        system_ext_root = system_ext_direct
+    else:
+        print("\n[ERROR] Không tìm thấy partition system_ext để khôi phục MiuiSystemUI.apk")
+        return False
+    
+    # Find original MiuiSystemUI.apk location
+    apk_pattern = os.path.join(system_ext_root, "**", MIUI_SYSTEM_UI_APK_NAME)
+    apk_candidates = sorted(glob.glob(apk_pattern, recursive=True))
+    
+    if not apk_candidates:
+        print("\n[ERROR] Không tìm thấy đích MiuiSystemUI.apk trong system_ext để ghi đè")
+        return False
+    
+    target_apk = apk_candidates[0]
+    try:
+        if os.path.exists(target_apk):
+            os.remove(target_apk)
+        shutil.move(rebuilt_apk, target_apk)
+        print(f"\n[OK] Đã di chuyển {MIUI_SYSTEM_UI_APK_NAME} mới build -> {target_apk}")
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi khôi phục {MIUI_SYSTEM_UI_APK_NAME} về system_ext: {exc}")
+        return False
+
+def _replace_method_body(file_path: str, method_pattern: str, new_body_lines: list) -> bool:
+    """Replace the body of a smali method with new content.
+    
+    Args:
+        file_path: Path to the smali file
+        method_pattern: Regex pattern to match the method signature
+        new_body_lines: List of strings representing the new method body
+        
+    Returns:
+        True if successful, False otherwise
+    """
+    import re
+    
+    if not os.path.isfile(file_path):
+        print(f"\n[WARN] Không tìm thấy file: {file_path}")
+        return False
+    
+    try:
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        
+        method_start = -1
+        method_end = -1
+        
+        for idx, line in enumerate(lines):
+            if method_start == -1:
+                if re.search(method_pattern, line):
+                    method_start = idx
+                continue
+            
+            if ".end method" in line:
+                method_end = idx
+                break
+        
+        if method_start == -1:
+            print(f"\n[WARN] Không tìm thấy method cần thay trong {os.path.basename(file_path)}")
+            return False
+        if method_end == -1:
+            print(f"\n[WARN] Không tìm thấy kết thúc method trong {os.path.basename(file_path)}")
+            return False
+        
+        replacement = [lines[method_start]] + new_body_lines + [lines[method_end]]
+        lines[method_start:method_end + 1] = replacement
+        
+        with open(file_path, 'w', encoding='utf-8', errors='ignore') as f:
+            f.writelines(lines)
+        
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi thay nội dung method trong {os.path.basename(file_path)}: {exc}")
+        return False
+
+def _handle_fix_earlier_notification(work_dir: str, settings) -> None:
+    """Fix earlier notification in MiuiSystemUI.
+    
+    This handler patches two smali files:
+    1. FoldCoordinator.attach() - make it return immediately
+    2. MiuiBaseNotifUtil.shouldSuppressFold()Z - make it always return true
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    MIUI_SYSTEM_UI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    
+    apk_src_dir = os.path.join(work_dir, MIUI_SYSTEM_UI_SRC_DIR_NAME)
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để fix earlier notification")
+        return
+    
+    # Find FoldCoordinator.smali
+    fold_coordinator_file = _find_smali(apk_src_dir, "FoldCoordinator.smali")
+    if not fold_coordinator_file:
+        print("\n[WARN] Không tìm thấy FoldCoordinator.smali")
+        fold_coordinator_ok = False
+    else:
+        # Patch FoldCoordinator.attach()
+        fold_coordinator_ok = _replace_method_body(
+            fold_coordinator_file,
+            r"\.method\s+public\s+final\s+attach\b",
+            [
+                "\n",
+                "    .registers 2\n",
+                "\n",
+                "    return-void\n",
+                "\n",
+            ],
+        )
+        if fold_coordinator_ok:
+            print("\n[OK] Đã patch FoldCoordinator.attach")
+    
+    # Find MiuiBaseNotifUtil.smali
+    miui_base_notif_util_file = _find_smali(apk_src_dir, "MiuiBaseNotifUtil.smali")
+    if not miui_base_notif_util_file:
+        print("\n[WARN] Không tìm thấy MiuiBaseNotifUtil.smali")
+        miui_base_notif_ok = False
+    else:
+        # Patch MiuiBaseNotifUtil.shouldSuppressFold()Z
+        miui_base_notif_ok = _replace_method_body(
+            miui_base_notif_util_file,
+            r"\.method\s+public\s+static\s+shouldSuppressFold\(\)Z",
+            [
+                "\n",
+                "    .registers 1\n",
+                "\n",
+                "    const/4 v0, 0x1\n",
+                "\n",
+                "    return v0\n",
+                "\n",
+            ],
+        )
+        if miui_base_notif_ok:
+            print("\n[OK] Đã patch MiuiBaseNotifUtil.shouldSuppressFold()Z")
+    
+    # Copy ForceMaxFps.smali from app_root/bin/maxfps/ with SystemUI package descriptor
+    _stage_systemui_force_max_fps(apk_src_dir)
+
+
+def _stage_systemui_force_max_fps(apk_src_dir: str) -> bool:
+    """Copy ``bin/maxfps/ForceMaxFps.smali`` into ``MiuiSystemUI_apk_src`` with
+    the ``Lcom/android/systemui/util/ForceMaxFps;`` package descriptor so
+    Dalvik/ART resolves it cleanly under SystemUI.
+    """
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], "bin", "maxfps", "ForceMaxFps.smali"))
+    _here = os.path.abspath(__file__)
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(_here)), "bin", "maxfps", "ForceMaxFps.smali"))
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(_here))), "bin", "maxfps", "ForceMaxFps.smali"))
+
+    maxfps_source = next((p for p in candidates if os.path.isfile(p)), None)
+    if maxfps_source is None:
+        print(f"\n[WARN] Không tìm thấy ForceMaxFps.smali trong bin/maxfps ({candidates[0]})")
+        return False
+
+    maxfps_dest = os.path.join(
+        apk_src_dir, "smali", "classes", "com", "android", "systemui", "util", "ForceMaxFps.smali"
+    )
+    try:
+        with open(maxfps_source, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+        content = content.replace(
+            "Lcom/miui/powerkeeper/utils/ForceMaxFps;",
+            "Lcom/android/systemui/util/ForceMaxFps;",
+        )
+        os.makedirs(os.path.dirname(maxfps_dest), exist_ok=True)
+        with open(maxfps_dest, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        print(f"\n[OK] Đã stage ForceMaxFps.smali (SystemUI) -> {maxfps_dest}")
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi stage ForceMaxFps.smali cho SystemUI: {exc}")
+        return False
+
+
+def _handle_clock_color_style(work_dir: str, settings) -> None:
+    """Patch MiuiClock.smali to conditionally apply red color based on Settings.system runtime value.
+    
+    This injects code that checks Settings.system key "hyperur_clockstyle" AT RUNTIME:
+    - If hyperur_clockstyle == 1: Apply red color (0xFFFF453A) to '1' and ':'
+    - If hyperur_clockstyle == 0 or missing: Keep original colors
+    
+    The patch modifies the updateTime()V method to call applyRedColorToOneAndColon()
+    which internally checks the Settings.system value and conditionally applies colors.
+    
+    This allows ROM builds to include the patch while letting users control it via Settings.
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    import re
+    import glob
+    
+    print(f"\n[INFO] Patching MiuiClock.smali for runtime conditional clock colors (Settings.system)...")
+    
+    MIUI_SYSTEM_UI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    
+    apk_src_dir = os.path.join(work_dir, MIUI_SYSTEM_UI_SRC_DIR_NAME)
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để xử lý clock color style")
+        return
+    
+    # Find MiuiClock.smali
+    pattern = os.path.join(apk_src_dir, "**", "MiuiClock.smali")
+    candidates = sorted(glob.glob(pattern, recursive=True))
+    if not candidates:
+        print("\n[WARN] Không tìm thấy MiuiClock.smali trong MiuiSystemUI_apk_src")
+        return
+    
+    clock_file = candidates[0]
+    try:
+        with open(clock_file, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        
+        # Find method ".method public [final] updateTime()V" (A15 omits final, A16 includes final)
+        method_start = -1
+        method_end = -1
+        for idx, line in enumerate(lines):
+            if method_start == -1:
+                if re.search(r"\.method\s+public\s+(?:final\s+)?updateTime\(\)V", line):
+                    method_start = idx
+                    continue
+            if method_start != -1 and ".end method" in line:
+                method_end = idx
+                break
+        
+        if method_start == -1 or method_end == -1:
+            print(f"\n[WARN] Không tìm thấy method updateTime()V trong {os.path.basename(clock_file)}")
+            return
+        
+        # Check if already patched
+        content_str = "".join(lines)
+        if "applyRedColorToOneAndColon" in content_str or "hyperur_clockstyle" in content_str:
+            print(f"\n[OK] Bỏ qua {os.path.basename(clock_file)}: patch clock_color_style đã tồn tại")
+            return
+        
+        # Find .locals / .registers and bump safely if needed
+        locals_patched = False
+        for idx in range(method_start + 1, method_end + 1):
+            m_reg = re.match(r"^(\s*)\.(locals|registers)\s+(\d+)", lines[idx])
+            if m_reg:
+                indent, directive, count_str = m_reg.groups()
+                count = int(count_str)
+                min_count = 10 if directive == "locals" else 11
+                if count < min_count:
+                    lines[idx] = f"{indent}.{directive} {min_count}\n"
+                locals_patched = True
+                break
+        
+        if not locals_patched:
+            print("\n[WARN] Không tìm thấy dòng .locals/.registers trong method updateTime()V")
+            return
+        
+        # Find the setText call and replace with conditional call
+        settext_re = re.compile(
+            r"invoke-virtual\s+\{p0,\s*v0\},\s*Landroid/widget/TextView;->setText\(Ljava/lang/CharSequence;\)V"
+        )
+        replaced_count = 0
+        for idx in range(method_start + 1, method_end + 1):
+            if settext_re.search(lines[idx]):
+                indent = lines[idx][:len(lines[idx]) - len(lines[idx].lstrip())]
+                # Replace with conditional color application
+                replacement = [
+                    f"{indent}invoke-virtual {{p0, v0}}, Lcom/android/systemui/statusbar/views/MiuiClock;->applyRedColorToOneAndColon(Ljava/lang/String;)Ljava/lang/CharSequence;\n",
+                    "\n",
+                    f"{indent}move-result-object v2\n",
+                    "\n",
+                    f"{indent}invoke-virtual {{p0, v2}}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V\n",
+                ]
+                lines[idx:idx + 1] = replacement
+                replaced_count += 1
+                method_end += len(replacement) - 1
+        
+        if replaced_count == 0:
+            print("\n[WARN] Không tìm thấy invoke-virtual setText trong method updateTime()V")
+            return
+        
+        # Add the conditional helper method at the end of file
+        # This method checks Settings.system hyperur_clockstyle value at runtime
+        new_method = [
+            "\n",
+            ".method public applyRedColorToOneAndColon(Ljava/lang/String;)Ljava/lang/CharSequence;\n",
+            "    .locals 9\n",
+            "\n",
+            "    if-nez p1, :cond_text_ok\n",
+            "\n",
+            "    return-object p1\n",
+            "\n",
+            "    :cond_text_ok\n",
+            "    # Runtime check: Settings.System.getInt(getContext().getContentResolver(), \"hyperur_clockstyle\", 0)\n",
+            "    const/4 v1, 0x0\n",
+            "\n",
+            "    :try_start_0\n",
+            "    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;\n",
+            "\n",
+            "    move-result-object v0\n",
+            "\n",
+            "    if-eqz v0, :cond_check_setting\n",
+            "\n",
+            "    invoke-virtual {v0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;\n",
+            "\n",
+            "    move-result-object v0\n",
+            "\n",
+            "    if-eqz v0, :cond_check_setting\n",
+            "\n",
+            "    const-string v2, \"hyperur_clockstyle\"\n",
+            "\n",
+            "    const/4 v3, 0x0\n",
+            "\n",
+            "    invoke-static {v0, v2, v3}, Landroid/provider/Settings$System;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I\n",
+            "\n",
+            "    move-result v1\n",
+            "    :try_end_0\n",
+            "    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0\n",
+            "\n",
+            "    goto :cond_check_setting\n",
+            "\n",
+            "    :catch_0\n",
+            "    move-exception v0\n",
+            "\n",
+            "    const/4 v1, 0x0\n",
+            "\n",
+            "    :cond_check_setting\n",
+            "    # If hyperur_clockstyle is not 1, return original text\n",
+            "    const/4 v8, 0x1\n",
+            "\n",
+            "    if-ne v1, v8, :return_original\n",
+            "\n",
+            "    # Setting is 1 - apply red color styling\n",
+            "    new-instance v0, Landroid/text/SpannableString;\n",
+            "\n",
+            "    invoke-direct {v0, p1}, Landroid/text/SpannableString;-><init>(Ljava/lang/CharSequence;)V\n",
+            "\n",
+            "    # Red color: 0xFFFF453A\n",
+            "    const/high16 v2, -0x10000\n",
+            "\n",
+            "    or-int/lit16 v2, v2, 0x453a\n",
+            "\n",
+            "    # Span flag (SPAN_EXCLUSIVE_EXCLUSIVE)\n",
+            "    const/16 v3, 0x21\n",
+            "\n",
+            "    # Apply red to colon ':'\n",
+            "    const-string v4, \":\"\n",
+            "\n",
+            "    invoke-virtual {p1, v4}, Ljava/lang/String;->indexOf(Ljava/lang/String;)I\n",
+            "\n",
+            "    move-result v4\n",
+            "\n",
+            "    if-ltz v4, :skip_colon\n",
+            "\n",
+            "    new-instance v5, Landroid/text/style/ForegroundColorSpan;\n",
+            "\n",
+            "    invoke-direct {v5, v2}, Landroid/text/style/ForegroundColorSpan;-><init>(I)V\n",
+            "\n",
+            "    add-int/lit8 v6, v4, 0x1\n",
+            "\n",
+            "    invoke-virtual {v0, v5, v4, v6, v3}, Landroid/text/SpannableString;->setSpan(Ljava/lang/Object;III)V\n",
+            "\n",
+            "    :skip_colon\n",
+            "    # Apply red to first digit if it's '1'\n",
+            "    invoke-virtual {p1}, Ljava/lang/String;->length()I\n",
+            "\n",
+            "    move-result v4\n",
+            "\n",
+            "    if-lez v4, :skip_first_digit\n",
+            "\n",
+            "    const/4 v4, 0x0\n",
+            "\n",
+            "    invoke-virtual {p1, v4}, Ljava/lang/String;->charAt(I)C\n",
+            "\n",
+            "    move-result v5\n",
+            "\n",
+            "    const/16 v6, 0x31\n",
+            "\n",
+            "    if-ne v5, v6, :skip_first_digit\n",
+            "\n",
+            "    # First char is '1', apply red color\n",
+            "    new-instance v5, Landroid/text/style/ForegroundColorSpan;\n",
+            "\n",
+            "    invoke-direct {v5, v2}, Landroid/text/style/ForegroundColorSpan;-><init>(I)V\n",
+            "\n",
+            "    const/4 v2, 0x1\n",
+            "\n",
+            "    invoke-virtual {v0, v5, v4, v2, v3}, Landroid/text/SpannableString;->setSpan(Ljava/lang/Object;III)V\n",
+            "\n",
+            "    :skip_first_digit\n",
+            "    return-object v0\n",
+            "\n",
+            "    :return_original\n",
+            "    # hyperur_clockstyle is 0 or not 1 - return original text without color\n",
+            "    return-object p1\n",
+            ".end method\n",
+        ]
+        
+        lines.extend(new_method)
+        
+        with open(clock_file, 'w', encoding='utf-8', errors='ignore') as f:
+            f.writelines(lines)
+        
+        print(f"\n[OK] Đã patch {os.path.basename(clock_file)}: conditional clock_color_style")
+        
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch clock_color_style: {exc}")
+
+
+_CLOCK_SECONDS_OBSERVER_SMALI = """.class public final Lcom/android/systemui/statusbar/views/MiuiClock$SecondsObserver;
+.super Landroid/database/ContentObserver;
+
+
+# instance fields
+.field private final mClock:Lcom/android/systemui/statusbar/views/MiuiClock;
+
+
+# direct methods
+.method public constructor <init>(Lcom/android/systemui/statusbar/views/MiuiClock;Landroid/os/Handler;)V
+    .locals 0
+
+    invoke-direct {p0, p2}, Landroid/database/ContentObserver;-><init>(Landroid/os/Handler;)V
+
+    iput-object p1, p0, Lcom/android/systemui/statusbar/views/MiuiClock$SecondsObserver;->mClock:Lcom/android/systemui/statusbar/views/MiuiClock;
+
+    return-void
+.end method
+
+
+# virtual methods
+.method public onChange(Z)V
+    .locals 1
+
+    iget-object v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock$SecondsObserver;->mClock:Lcom/android/systemui/statusbar/views/MiuiClock;
+
+    if-eqz v0, :cond_end
+
+    invoke-virtual {v0}, Lcom/android/systemui/statusbar/views/MiuiClock;->onSecondsSettingChanged()V
+
+    :cond_end
+    return-void
+.end method
+"""
+
+_CLOCK_SECONDS_UPDATE_TIME_BLOCK = """    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isStatusBarClockSecondsEnabled()Z
+
+    move-result v3
+
+    if-eqz v3, :cond_sec_off
+
+    const/16 v3, 0x10
+
+    if-ne v2, v3, :cond_sec_24
+
+    iget v3, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mAmPmStyle:I
+
+    if-eqz v3, :cond_sec_24
+
+    const-string v3, "h:mm:ss"
+
+    invoke-virtual {v0, v1, v3}, Lmiuix/pickerwidget/date/Calendar;->format(Landroid/content/Context;Ljava/lang/CharSequence;)Ljava/lang/String;
+
+    move-result-object v0
+
+    goto :goto_3
+
+    :cond_sec_24
+    invoke-virtual {v0}, Lmiuix/pickerwidget/date/Calendar;->getTimeInMillis()J
+
+    move-result-wide v3
+
+    or-int/lit8 v0, v2, 0xe
+
+    invoke-static {v1, v3, v4, v0}, Lmiuix/pickerwidget/date/DateUtils;->formatDateTime(Landroid/content/Context;JI)Ljava/lang/String;
+
+    move-result-object v0
+
+    goto :goto_3
+
+    :cond_sec_off
+"""
+
+_CLOCK_SECONDS_IS_MAIN_BY_ID = """
+.method private isMainClockView()Z
+    .locals 2
+
+    invoke-virtual {p0}, Landroid/view/View;->getId()I
+
+    move-result v0
+
+    const v1, __CLOCK_ID__
+
+    if-ne v0, v1, :cond_not_main
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :cond_not_main
+    const/4 v0, 0x0
+
+    return v0
+.end method
+"""
+
+_CLOCK_SECONDS_IS_MAIN_BY_LOOKUP = """
+.method private isMainClockView()Z
+    .locals 4
+
+    :try_start_id
+    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_not_main
+
+    invoke-virtual {v0}, Landroid/content/Context;->getResources()Landroid/content/res/Resources;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_not_main
+
+    const-string v2, "clock"
+
+    const-string v3, "id"
+
+    invoke-virtual {v0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
+
+    move-result-object v0
+
+    invoke-virtual {v1, v2, v3, v0}, Landroid/content/res/Resources;->getIdentifier(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I
+
+    move-result v1
+    :try_end_id
+    .catch Ljava/lang/Exception; {:try_start_id .. :try_end_id} :catch_id
+
+    if-eqz v1, :cond_not_main
+
+    invoke-virtual {p0}, Landroid/view/View;->getId()I
+
+    move-result v0
+
+    if-ne v0, v1, :cond_not_main
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :catch_id
+    move-exception v0
+
+    :cond_not_main
+    const/4 v0, 0x0
+
+    return v0
+.end method
+"""
+
+_CLOCK_SECONDS_HELPERS = """
+.method private isStatusBarClockSecondsEnabled()Z
+    .locals 4
+
+    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isMainClockView()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_sec_disabled
+
+    :try_start_sec
+    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_sec_disabled
+
+    invoke-virtual {v0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_sec_disabled
+
+    const-string v1, "status_bar_clock_seconds"
+
+    const/4 v2, 0x0
+
+    invoke-static {v0, v1, v2}, Landroid/provider/Settings$System;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v0
+    :try_end_sec
+    .catch Ljava/lang/Exception; {:try_start_sec .. :try_end_sec} :catch_sec
+
+    if-eqz v0, :cond_sec_disabled
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :catch_sec
+    move-exception v0
+
+    :cond_sec_disabled
+    const/4 v0, 0x0
+
+    return v0
+.end method
+
+.method public startClockSecondsIfNeeded()V
+    .locals 5
+
+    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isMainClockView()Z
+
+    move-result v0
+
+    if-nez v0, :cond_is_main
+
+    return-void
+
+    :cond_is_main
+    iget-object v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mSecondsObserver:Landroid/database/ContentObserver;
+
+    if-nez v0, :cond_obs_ready
+
+    :try_start_reg
+    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_obs_ready
+
+    invoke-virtual {v0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_obs_ready
+
+    const-string v1, "status_bar_clock_seconds"
+
+    invoke-static {v1}, Landroid/provider/Settings$System;->getUriFor(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_obs_ready
+
+    new-instance v2, Landroid/os/Handler;
+
+    invoke-static {}, Landroid/os/Looper;->getMainLooper()Landroid/os/Looper;
+
+    move-result-object v3
+
+    invoke-direct {v2, v3}, Landroid/os/Handler;-><init>(Landroid/os/Looper;)V
+
+    new-instance v3, Lcom/android/systemui/statusbar/views/MiuiClock$SecondsObserver;
+
+    invoke-direct {v3, p0, v2}, Lcom/android/systemui/statusbar/views/MiuiClock$SecondsObserver;-><init>(Lcom/android/systemui/statusbar/views/MiuiClock;Landroid/os/Handler;)V
+
+    const/4 v4, 0x0
+
+    invoke-virtual {v0, v1, v4, v3}, Landroid/content/ContentResolver;->registerContentObserver(Landroid/net/Uri;ZLandroid/database/ContentObserver;)V
+
+    const-string v1, "status_bar_clock_date"
+
+    invoke-static {v1}, Landroid/provider/Settings$System;->getUriFor(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_save_obs
+
+    invoke-virtual {v0, v1, v4, v3}, Landroid/content/ContentResolver;->registerContentObserver(Landroid/net/Uri;ZLandroid/database/ContentObserver;)V
+
+    :cond_save_obs
+    iput-object v3, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mSecondsObserver:Landroid/database/ContentObserver;
+    :try_end_reg
+    .catch Ljava/lang/Exception; {:try_start_reg .. :try_end_reg} :catch_reg
+
+    goto :cond_obs_ready
+
+    :catch_reg
+    move-exception v0
+
+    :cond_obs_ready
+    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->onSecondsSettingChanged()V
+
+    return-void
+.end method
+
+.method private isStatusBarClockDateEnabled()Z
+    .locals 4
+
+    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isMainClockView()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_date_disabled
+
+    :try_start_date
+    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_date_disabled
+
+    invoke-virtual {v0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_date_disabled
+
+    const-string v1, "status_bar_clock_date"
+
+    const/4 v2, 0x0
+
+    invoke-static {v0, v1, v2}, Landroid/provider/Settings$System;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v0
+    :try_end_date
+    .catch Ljava/lang/Exception; {:try_start_date .. :try_end_date} :catch_date
+
+    if-eqz v0, :cond_date_disabled
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :catch_date
+    move-exception v0
+
+    :cond_date_disabled
+    const/4 v0, 0x0
+
+    return v0
+.end method
+
+.method private appendClockDateIfNeeded(Ljava/lang/String;)Ljava/lang/String;
+    .locals 4
+
+    if-eqz p1, :cond_date_ret
+
+    iget v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mClockMode:I
+
+    if-nez v0, :cond_date_ret
+
+    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isStatusBarClockDateEnabled()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_date_ret
+
+    iget-object v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mMiuiStatusBarClockController:Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;
+
+    if-eqz v0, :cond_date_ret
+
+    iget-object v1, v0, Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;->mCalendar:Lmiuix/pickerwidget/date/Calendar;
+
+    if-eqz v1, :cond_date_ret
+
+    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_date_ret
+
+    :try_start_date_fmt
+    const-string v2, "dd/MM"
+
+    invoke-virtual {v1, v0, v2}, Lmiuix/pickerwidget/date/Calendar;->format(Landroid/content/Context;Ljava/lang/CharSequence;)Ljava/lang/String;
+
+    move-result-object v1
+    :try_end_date_fmt
+    .catch Ljava/lang/Exception; {:try_start_date_fmt .. :try_end_date_fmt} :catch_date_fmt
+
+    if-eqz v1, :cond_date_ret
+
+    new-instance v2, Ljava/lang/StringBuilder;
+
+    invoke-direct {v2, p1}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    const-string v3, " | "
+
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object p1
+
+    return-object p1
+
+    :catch_date_fmt
+    move-exception v0
+
+    :cond_date_ret
+    return-object p1
+.end method
+
+.method public stopClockSeconds()V
+    .locals 3
+
+    invoke-virtual {p0, p0}, Landroid/view/View;->removeCallbacks(Ljava/lang/Runnable;)Z
+
+    iget-object v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mSecondsObserver:Landroid/database/ContentObserver;
+
+    if-eqz v0, :cond_stop_done
+
+    const/4 v1, 0x0
+
+    iput-object v1, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mSecondsObserver:Landroid/database/ContentObserver;
+
+    :try_start_unreg
+    invoke-virtual {p0}, Landroid/widget/TextView;->getContext()Landroid/content/Context;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_stop_done
+
+    invoke-virtual {v1}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_stop_done
+
+    invoke-virtual {v1, v0}, Landroid/content/ContentResolver;->unregisterContentObserver(Landroid/database/ContentObserver;)V
+    :try_end_unreg
+    .catch Ljava/lang/Exception; {:try_start_unreg .. :try_end_unreg} :catch_unreg
+
+    goto :cond_stop_done
+
+    :catch_unreg
+    move-exception v0
+
+    :cond_stop_done
+    return-void
+.end method
+
+.method public onSecondsSettingChanged()V
+    .locals 6
+
+    invoke-virtual {p0, p0}, Landroid/view/View;->removeCallbacks(Ljava/lang/Runnable;)Z
+
+    iget-boolean v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mAttached:Z
+
+    if-nez v0, :cond_attached_ok
+
+    return-void
+
+    :cond_attached_ok
+    invoke-static {}, Ljava/lang/System;->currentTimeMillis()J
+
+    move-result-wide v4
+
+    iget-object v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mMiuiStatusBarClockController:Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;
+
+    if-eqz v0, :cond_do_update
+
+    iget-object v1, v0, Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;->mCalendar:Lmiuix/pickerwidget/date/Calendar;
+
+    if-eqz v1, :cond_do_update
+
+    iget-boolean v0, v0, Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;->mDemoMode:Z
+
+    if-nez v0, :cond_do_update
+
+    invoke-virtual {v1, v4, v5}, Lmiuix/pickerwidget/date/Calendar;->setTimeInMillis(J)V
+
+    :cond_do_update
+    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->updateTime()V
+
+    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isStatusBarClockSecondsEnabled()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_osc_end
+
+    const-wide/16 v2, 0x3e8
+
+    rem-long v0, v4, v2
+
+    sub-long v0, v2, v0
+
+    invoke-virtual {p0, p0, v0, v1}, Landroid/view/View;->postDelayed(Ljava/lang/Runnable;J)Z
+
+    :cond_osc_end
+    return-void
+.end method
+
+.method public final run()V
+    .locals 6
+
+    iget-boolean v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mAttached:Z
+
+    if-eqz v0, :cond_run_end
+
+    invoke-direct {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->isStatusBarClockSecondsEnabled()Z
+
+    move-result v0
+
+    if-nez v0, :cond_run_enabled
+
+    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->updateTime()V
+
+    return-void
+
+    :cond_run_enabled
+    invoke-static {}, Ljava/lang/System;->currentTimeMillis()J
+
+    move-result-wide v4
+
+    invoke-virtual {p0}, Landroid/view/View;->isShown()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_run_post
+
+    iget-object v0, p0, Lcom/android/systemui/statusbar/views/MiuiClock;->mMiuiStatusBarClockController:Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;
+
+    if-eqz v0, :cond_run_upd
+
+    iget-object v1, v0, Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;->mCalendar:Lmiuix/pickerwidget/date/Calendar;
+
+    if-eqz v1, :cond_run_upd
+
+    iget-boolean v0, v0, Lcom/android/systemui/statusbar/policy/MiuiStatusBarClockController;->mDemoMode:Z
+
+    if-nez v0, :cond_run_upd
+
+    invoke-virtual {v1, v4, v5}, Lmiuix/pickerwidget/date/Calendar;->setTimeInMillis(J)V
+
+    :cond_run_upd
+    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->updateTime()V
+
+    :cond_run_post
+    const-wide/16 v2, 0x3e8
+
+    rem-long v0, v4, v2
+
+    sub-long v0, v2, v0
+
+    invoke-virtual {p0, p0, v0, v1}, Landroid/view/View;->postDelayed(Ljava/lang/Runnable;J)Z
+
+    :cond_run_end
+    return-void
+.end method
+"""
+
+
+def _resolve_systemui_clock_id(apk_src_dir: str):
+    """Return the ``@id/clock`` hex string (e.g. ``0x7f0b029d``) from public.xml, or None."""
+    import re
+    candidates = [
+        os.path.join(apk_src_dir, "resources", "package_1", "res", "values", "public.xml"),
+        os.path.join(apk_src_dir, "res", "values", "public.xml"),
+    ]
+    for pub in candidates:
+        if not os.path.isfile(pub):
+            continue
+        try:
+            with open(pub, "r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+        except Exception:
+            continue
+        for tag in re.findall(r"<public\b[^>]*>", text):
+            if re.search(r'\btype="id"', tag) and re.search(r'\bname="clock"', tag):
+                m = re.search(r'\bid="(0x[0-9a-fA-F]+)"', tag)
+                if m:
+                    return m.group(1).lower()
+    return None
+
+
+def _handle_clock_seconds(work_dir: str, settings) -> None:
+    """Patch MiuiClock.smali to show seconds and/or date on the status bar clock (A15 & A16).
+
+    Runtime-controlled independently by ``Settings.System`` keys:
+      * ``status_bar_clock_seconds`` (0 = off, 1 = on) -> ticks every second
+      * ``status_bar_clock_date`` (0 = off, 1 = on) -> appends `` | dd/MM``
+    Only the main status bar ``@id/clock`` view is affected; a ContentObserver
+    listens to both URIs and re-evaluates immediately when toggled.
+    ``@id/clock`` is resolved from public.xml at patch time, falling back to
+    ``Resources.getIdentifier("clock", "id", pkg)`` at runtime.
+    """
+    import re
+    import glob
+
+    print("\n[INFO] Patching MiuiClock.smali for status bar clock seconds & date...")
+
+    apk_src_dir = os.path.join(work_dir, "MiuiSystemUI_apk_src")
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để xử lý clock seconds")
+        return
+
+    candidates = sorted(glob.glob(os.path.join(apk_src_dir, "**", "MiuiClock.smali"), recursive=True))
+    if not candidates:
+        print("\n[WARN] Không tìm thấy MiuiClock.smali trong MiuiSystemUI_apk_src")
+        return
+    clock_file = candidates[0]
+
+    # Companion ContentObserver class (always ensure it exists)
+    observer_file = os.path.join(os.path.dirname(clock_file), "MiuiClock$SecondsObserver.smali")
+    try:
+        with open(observer_file, "w", encoding="utf-8") as fh:
+            fh.write(_CLOCK_SECONDS_OBSERVER_SMALI)
+    except Exception as exc:
+        print(f"\n[ERROR] Không ghi được {os.path.basename(observer_file)}: {exc}")
+        return
+
+    try:
+        with open(clock_file, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+
+        if "status_bar_clock_seconds" in content or "onSecondsSettingChanged" in content:
+            print("\n[OK] Bỏ qua MiuiClock.smali: patch clock_seconds đã tồn tại")
+            return
+
+        def _method_span(text, sig_regex):
+            m = re.search(sig_regex, text)
+            if not m:
+                return None
+            end = text.find(".end method", m.end())
+            if end == -1:
+                return None
+            return m.start(), end
+
+        # 1. Hook updateTime()V
+        span = _method_span(content, r"\.method\s+public\s+(?:final\s+)?updateTime\(\)V")
+        if span is None:
+            print("\n[WARN] Không tìm thấy method updateTime()V")
+            return
+        body = content[span[0]:span[1]]
+        amp = re.search(r"^[^\n]*Lcom/android/systemui/statusbar/views/MiuiClock;->mAmPmStyle:I", body, re.MULTILINE)
+        goto3 = re.search(r"^[ \t]*:goto_3\r?\n", body, re.MULTILINE)
+        if amp is None or goto3 is None:
+            print("\n[WARN] updateTime()V không có điểm chèn mAmPmStyle/:goto_3 tương thích")
+            return
+        new_body = body[:amp.start()] + _CLOCK_SECONDS_UPDATE_TIME_BLOCK + "\n" + body[amp.start():]
+        goto3_after = re.search(r"^[ \t]*:goto_3\r?\n", new_body, re.MULTILINE)
+        new_body = (
+            new_body[:goto3_after.end()]
+            + "    invoke-direct {p0, v0}, Lcom/android/systemui/statusbar/views/MiuiClock;->appendClockDateIfNeeded(Ljava/lang/String;)Ljava/lang/String;\n"
+            + "\n"
+            + "    move-result-object v0\n\n"
+            + new_body[goto3_after.end():]
+        )
+
+        def _bump(m):
+            directive, count = m.group(2), int(m.group(3))
+            minimum = 9 if directive == "locals" else 10
+            return f"{m.group(1)}.{directive} {max(count, minimum)}"
+        new_body = re.sub(r"^(\s*)\.(locals|registers)\s+(\d+)", _bump, new_body, count=1, flags=re.MULTILINE)
+        content = content[:span[0]] + new_body + content[span[1]:]
+
+        # 2. Hook onAttachedToWindow()V
+        span = _method_span(content, r"\.method\s+public\s+(?:final\s+)?onAttachedToWindow\(\)V")
+        if span is None:
+            print("\n[WARN] Không tìm thấy method onAttachedToWindow()V")
+            return
+        body = content[span[0]:span[1]]
+        upd_line = "invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->updateTime()V"
+        idx = body.find(upd_line)
+        if idx == -1:
+            print("\n[WARN] onAttachedToWindow()V không gọi updateTime()")
+            return
+        idx += len(upd_line)
+        body = (body[:idx]
+                + "\n\n    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->startClockSecondsIfNeeded()V"
+                + body[idx:])
+        content = content[:span[0]] + body + content[span[1]:]
+
+        # 3. Hook onDetachedFromWindow()V
+        span = _method_span(content, r"\.method\s+public\s+(?:final\s+)?onDetachedFromWindow\(\)V")
+        if span is None:
+            print("\n[WARN] Không tìm thấy method onDetachedFromWindow()V")
+            return
+        body = content[span[0]:span[1]]
+        sup_line = "invoke-super {p0}, Landroid/widget/TextView;->onDetachedFromWindow()V"
+        idx = body.find(sup_line)
+        if idx == -1:
+            print("\n[WARN] onDetachedFromWindow()V không gọi super")
+            return
+        idx += len(sup_line)
+        body = (body[:idx]
+                + "\n\n    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->stopClockSeconds()V"
+                + body[idx:])
+        content = content[:span[0]] + body + content[span[1]:]
+
+        # 4. Interface + field
+        if ".implements Ljava/lang/Runnable;" not in content:
+            if "# interfaces\n" in content:
+                content = content.replace("# interfaces\n", "# interfaces\n.implements Ljava/lang/Runnable;\n", 1)
+            else:
+                content = re.sub(r"(\.source[^\n]*\n)", r"\1\n# interfaces\n.implements Ljava/lang/Runnable;\n", content, count=1)
+        field_line = ".field private mSecondsObserver:Landroid/database/ContentObserver;\n"
+        if "mSecondsObserver" not in content:
+            if "# instance fields\n" in content:
+                content = content.replace("# instance fields\n", "# instance fields\n" + field_line + "\n", 1)
+            else:
+                content = re.sub(r"(\n# direct methods)", "\n# instance fields\n" + field_line + r"\1", content, count=1)
+
+        # 5. Helper methods
+        clock_id = _resolve_systemui_clock_id(apk_src_dir)
+        if clock_id:
+            is_main = _CLOCK_SECONDS_IS_MAIN_BY_ID.replace("__CLOCK_ID__", clock_id)
+            print(f"\n[OK] @id/clock = {clock_id} (từ public.xml)")
+        else:
+            is_main = _CLOCK_SECONDS_IS_MAIN_BY_LOOKUP
+            print("\n[INFO] Không đọc được @id/clock từ public.xml, dùng getIdentifier() lúc runtime")
+        if not content.endswith("\n"):
+            content += "\n"
+        content += is_main + _CLOCK_SECONDS_HELPERS
+
+        with open(clock_file, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write(content)
+        print(f"\n[OK] Đã patch {os.path.basename(clock_file)}: clock_seconds (status_bar_clock_seconds)")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch clock_seconds: {exc}")
+
+
+def export_and_decompile_setting(project_dir: str, work_dir: str = None) -> None:
+    """Export Settings.apk từ system_ext và decompile bằng APKEditor.jar.
+    
+    Args:
+        project_dir: Thư mục project (chứa system_ext unpacked)
+        work_dir: Nơi sẽ chứa Settings.apk mới và thư mục source đã decompile
+    """
+    SETTINGS_APK_NAME = "Settings.apk"
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir)
+    
+    print("\n[INFO] Đang export + decompile Settings.apk...")
+    
+    dest_dir = work_dir or project_dir
+    
+    # Resolve system_ext partition root
+    system_ext_direct = os.path.join(project_dir, "system_ext")
+    system_ext_nested = os.path.join(system_ext_direct, "system_ext")
+    
+    if os.path.isdir(system_ext_nested):
+        system_ext_root = system_ext_nested
+    elif os.path.isdir(system_ext_direct):
+        system_ext_root = system_ext_direct
+    else:
+        print("\n[ERROR] Không tìm thấy partition system_ext để xử lý Settings.apk")
+        return
+    
+    # Find Settings.apk
+    apk_pattern = os.path.join(system_ext_root, "**", SETTINGS_APK_NAME)
+    apk_candidates = sorted(glob.glob(apk_pattern, recursive=True))
+    
+    if not apk_candidates:
+        print("\n[ERROR] Không tìm thấy Settings.apk trong system_ext sau khi unpack")
+        return
+    
+    src_apk = apk_candidates[0]
+    dest_apk = os.path.join(dest_dir, SETTINGS_APK_NAME)
+    dest_apk_src = os.path.join(dest_dir, SETTINGS_APK_SRC_DIR_NAME)
+    apk_editor_src = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    apk_editor_dst = os.path.join(dest_dir, APK_EDITOR_JAR_NAME)
+    
+    print(f"\n[OK] Tìm thấy {SETTINGS_APK_NAME}: {src_apk}")
+    
+    # Copy APK to work directory
+    try:
+        if os.path.exists(dest_apk):
+            os.remove(dest_apk)
+        shutil.copy2(src_apk, dest_apk)
+        print(f"\n[OK] Đã xuất {SETTINGS_APK_NAME} -> {dest_apk}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi xuất {SETTINGS_APK_NAME}: {exc}")
+        return
+    
+    # Copy APKEditor.jar
+    if not os.path.isfile(apk_editor_src):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_src}")
+        return
+    
+    try:
+        if os.path.exists(apk_editor_dst):
+            os.remove(apk_editor_dst)
+        shutil.copy2(apk_editor_src, apk_editor_dst)
+        print(f"\n[OK] Đã copy {APK_EDITOR_JAR_NAME} -> {apk_editor_dst}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {APK_EDITOR_JAR_NAME}: {exc}")
+        return
+    
+    # Decompile APK
+    try:
+        if os.path.exists(dest_apk_src):
+            shutil.rmtree(dest_apk_src)
+        
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_dst,
+            "d",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            dest_apk,
+            "-o",
+            dest_apk_src,
+        ]
+        print(f"\n[OK] Đang decompile {SETTINGS_APK_NAME} -> {dest_apk_src} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=dest_dir)
+        
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"\n[ERROR] Lỗi khi decompile {SETTINGS_APK_NAME}: {err}")
+            else:
+                print(f"\n[ERROR] Lỗi khi decompile {SETTINGS_APK_NAME} (exit code {result.returncode})")
+            return
+        
+        if os.path.isdir(dest_apk_src):
+            print(f"\n[OK] Đã decompile xong {SETTINGS_APK_NAME}")
+        else:
+            print(f"\n[WARN] Lệnh decompile đã chạy nhưng không tạo thư mục {dest_apk_src}")
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi decompile {SETTINGS_APK_NAME}: {exc}")
+
+
+def export_and_decompile_provision(project_dir: str, work_dir: str = None) -> bool:
+    """Export Provision.apk từ system_ext và decompile bằng APKEditor.jar.
+    
+    Args:
+        project_dir: Thư mục project (chứa system_ext unpacked)
+        work_dir: Nơi sẽ chứa Provision.apk mới và thư mục source đã decompile
+        
+    Returns:
+        True nếu thành công, False nếu thất bại
+    """
+    PROVISION_APK_NAME = "Provision.apk"
+    PROVISION_APK_SRC_DIR_NAME = "Provision_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir)
+    
+    print("\n[INFO] Đang export + decompile Provision.apk...")
+    
+    dest_dir = work_dir or project_dir
+    
+    # Resolve system_ext partition root
+    system_ext_direct = os.path.join(project_dir, "system_ext")
+    system_ext_nested = os.path.join(system_ext_direct, "system_ext")
+    
+    if os.path.isdir(system_ext_nested):
+        system_ext_root = system_ext_nested
+    elif os.path.isdir(system_ext_direct):
+        system_ext_root = system_ext_direct
+    else:
+        print("\n[ERROR] Không tìm thấy partition system_ext để xử lý Provision.apk")
+        return False
+    
+    # Find Provision.apk
+    apk_pattern = os.path.join(system_ext_root, "**", PROVISION_APK_NAME)
+    apk_candidates = sorted(glob.glob(apk_pattern, recursive=True))
+    
+    if not apk_candidates:
+        print("\n[ERROR] Không tìm thấy Provision.apk trong system_ext sau khi unpack")
+        return False
+    
+    src_apk = apk_candidates[0]
+    dest_apk = os.path.join(dest_dir, PROVISION_APK_NAME)
+    dest_apk_src = os.path.join(dest_dir, PROVISION_APK_SRC_DIR_NAME)
+    apk_editor_src = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    apk_editor_dst = os.path.join(dest_dir, APK_EDITOR_JAR_NAME)
+    
+    print(f"\n[OK] Tìm thấy {PROVISION_APK_NAME}: {src_apk}")
+    
+    # Copy APK to work directory
+    try:
+        if os.path.exists(dest_apk):
+            os.remove(dest_apk)
+        shutil.copy2(src_apk, dest_apk)
+        print(f"\n[OK] Đã xuất {PROVISION_APK_NAME} -> {dest_apk}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi xuất {PROVISION_APK_NAME}: {exc}")
+        return False
+    
+    # Copy APKEditor.jar
+    if not os.path.isfile(apk_editor_src):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_src}")
+        return False
+    
+    try:
+        if os.path.exists(apk_editor_dst):
+            os.remove(apk_editor_dst)
+        shutil.copy2(apk_editor_src, apk_editor_dst)
+        print(f"\n[OK] Đã copy {APK_EDITOR_JAR_NAME} -> {apk_editor_dst}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {APK_EDITOR_JAR_NAME}: {exc}")
+        return False
+    
+    # Decompile APK
+    try:
+        if os.path.exists(dest_apk_src):
+            shutil.rmtree(dest_apk_src)
+        
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_dst,
+            "d",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            dest_apk,
+            "-o",
+            dest_apk_src,
+        ]
+        print(f"\n[OK] Đang decompile {PROVISION_APK_NAME} -> {dest_apk_src} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=dest_dir)
+        
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"\n[ERROR] Lỗi khi decompile {PROVISION_APK_NAME}: {err}")
+            else:
+                print(f"\n[ERROR] Lỗi khi decompile {PROVISION_APK_NAME} (exit code {result.returncode})")
+            return False
+        
+        if os.path.isdir(dest_apk_src):
+            print(f"\n[OK] Đã decompile xong {PROVISION_APK_NAME}")
+            return True
+        else:
+            print(f"\n[WARN] Lệnh decompile đã chạy nhưng không tạo thư mục {dest_apk_src}")
+            return False
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi decompile {PROVISION_APK_NAME}: {exc}")
+        return False
+
+
+def export_and_decompile_powerkeeper(project_dir: str, work_dir: str = None) -> bool:
+    """Export PowerKeeper.apk từ system hoặc system_ext và decompile bằng APKEditor.jar.
+
+    PowerKeeper.apk is searched in both the ``system`` and ``system_ext``
+    partitions (system first, then system_ext) because the partition
+    layout differs between HyperOS versions and ROM sources.
+
+    Args:
+        project_dir: Thư mục project (chứa system/system_ext unpacked)
+        work_dir: Nơi sẽ chứa PowerKeeper.apk mới và thư mục source đã decompile
+
+    Returns:
+        True nếu thành công, False nếu thất bại
+    """
+    POWERKEEPER_APK_NAME = "PowerKeeper.apk"
+    POWERKEEPER_APK_SRC_DIR_NAME = "PowerKeeper_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir)
+
+    print("\n[INFO] Đang export + decompile PowerKeeper.apk...")
+
+    dest_dir = work_dir or project_dir
+
+    # PowerKeeper can live in either the ``system`` partition (older
+    # HyperOS / stock MIUI layout) or the ``system_ext`` partition
+    # (newer HyperOS split-system layout). Build an ordered list of
+    # candidate roots covering both nested (``<part>/<part>``) and direct
+    # (``<part>``) layouts for each partition, then search them in turn.
+    partition_roots = []
+    for part in ("system", "system_ext"):
+        for root in (
+            os.path.join(project_dir, part, part),
+            os.path.join(project_dir, part),
+        ):
+            if os.path.isdir(root) and root not in partition_roots:
+                partition_roots.append(root)
+
+    if not partition_roots:
+        print("\n[ERROR] Không tìm thấy partition system/system_ext để xử lý PowerKeeper.apk")
+        return False
+
+    # Find PowerKeeper.apk across the candidate roots.
+    src_apk = None
+    for root in partition_roots:
+        apk_pattern = os.path.join(root, "**", POWERKEEPER_APK_NAME)
+        apk_candidates = sorted(glob.glob(apk_pattern, recursive=True))
+        if apk_candidates:
+            src_apk = apk_candidates[0]
+            break
+
+    if src_apk is None:
+        print(f"\n[ERROR] Không tìm thấy {POWERKEEPER_APK_NAME} trong system hoặc system_ext sau khi unpack")
+        return False
+
+    dest_apk = os.path.join(dest_dir, POWERKEEPER_APK_NAME)
+    dest_apk_src = os.path.join(dest_dir, POWERKEEPER_APK_SRC_DIR_NAME)
+    apk_editor_src = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    apk_editor_dst = os.path.join(dest_dir, APK_EDITOR_JAR_NAME)
+
+    print(f"\n[OK] Tìm thấy {POWERKEEPER_APK_NAME}: {src_apk}")
+
+    # Copy APK to work directory
+    try:
+        if os.path.exists(dest_apk):
+            os.remove(dest_apk)
+        shutil.copy2(src_apk, dest_apk)
+        print(f"\n[OK] Đã xuất {POWERKEEPER_APK_NAME} -> {dest_apk}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi xuất {POWERKEEPER_APK_NAME}: {exc}")
+        return False
+
+    # Copy APKEditor.jar
+    if not os.path.isfile(apk_editor_src):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_src}")
+        return False
+
+    try:
+        if os.path.exists(apk_editor_dst):
+            os.remove(apk_editor_dst)
+        shutil.copy2(apk_editor_src, apk_editor_dst)
+        print(f"\n[OK] Đã copy {APK_EDITOR_JAR_NAME} -> {apk_editor_dst}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {APK_EDITOR_JAR_NAME}: {exc}")
+        return False
+
+    # Decompile APK
+    try:
+        if os.path.exists(dest_apk_src):
+            shutil.rmtree(dest_apk_src)
+
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_dst,
+            "d",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            dest_apk,
+            "-o",
+            dest_apk_src,
+        ]
+        print(f"\n[OK] Đang decompile {POWERKEEPER_APK_NAME} -> {dest_apk_src} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=dest_dir)
+
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"\n[ERROR] Lỗi khi decompile {POWERKEEPER_APK_NAME}: {err}")
+            else:
+                print(f"\n[ERROR] Lỗi khi decompile {POWERKEEPER_APK_NAME} (exit code {result.returncode})")
+            return False
+
+        if os.path.isdir(dest_apk_src):
+            print(f"\n[OK] Đã decompile xong {POWERKEEPER_APK_NAME}")
+            return True
+        else:
+            print(f"\n[WARN] Lệnh decompile đã chạy nhưng không tạo thư mục {dest_apk_src}")
+            return False
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi decompile {POWERKEEPER_APK_NAME}: {exc}")
+        return False
+
+def recompile_powerkeeper_apk(work_dir: str, project_dir: str = None) -> bool:
+    """Rebuild PowerKeeper.apk from decompiled source directory.
+
+    This function recompiles the PowerKeeper.apk from the PowerKeeper_apk_src
+    directory using APKEditor.jar, then removes the source directory after
+    successful build.
+
+    Args:
+        work_dir: Working directory containing PowerKeeper_apk_src and APKEditor.jar
+        project_dir: Project directory to read SDK version (defaults to work_dir)
+
+    Returns:
+        True if recompilation successful, False otherwise
+    """
+    import subprocess
+    import shutil
+
+    POWERKEEPER_APK_NAME = "PowerKeeper.apk"
+    POWERKEEPER_APK_SRC_DIR_NAME = "PowerKeeper_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir or work_dir)
+
+    print("\n[INFO] Đang recompile PowerKeeper.apk...")
+
+    apk_src_dir = os.path.join(work_dir, POWERKEEPER_APK_SRC_DIR_NAME)
+    output_apk = os.path.join(work_dir, POWERKEEPER_APK_NAME)
+
+    # Find APKEditor.jar - check work_dir first, then cwd_path
+    apk_editor_jar = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+    if not os.path.isfile(apk_editor_jar):
+        apk_editor_jar = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để build lại APK")
+        return False
+
+    if not os.path.isfile(apk_editor_jar):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_jar}")
+        return False
+
+    try:
+        if os.path.exists(output_apk):
+            os.remove(output_apk)
+
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_jar,
+            "b",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            apk_src_dir,
+            "-o",
+            output_apk,
+        ]
+
+        print(f"\n[INFO] Đang build lại {POWERKEEPER_APK_NAME} từ {POWERKEEPER_APK_SRC_DIR_NAME}...")
+        result = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=work_dir
+        )
+
+        if not os.path.isfile(output_apk):
+            print(f"\n[ERROR] Build lại thất bại: không tạo được file output")
+            return False
+
+        print(f"\n[OK] Build lại thành công -> {output_apk}")
+
+        # Remove source directory after successful build
+        try:
+            shutil.rmtree(apk_src_dir, ignore_errors=True)
+            print(f"\n[OK] Đã xóa thư mục source tạm: {apk_src_dir}")
+        except Exception:
+            print(f"\n[WARN] Không xóa được thư mục source tạm: {apk_src_dir}")
+
+        return True
+
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        if err:
+            print(f"\n[ERROR] Lỗi khi build lại {POWERKEEPER_APK_NAME}: {err}")
+        else:
+            print(f"\n[ERROR] Lỗi khi build lại {POWERKEEPER_APK_NAME} (exit code {exc.returncode})")
+        return False
+
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi build lại {POWERKEEPER_APK_NAME}: {exc}")
+        return False
+
+
+def restore_recompiled_powerkeeper_to_project(project_dir: str, work_dir: str) -> bool:
+    """Move the newly built PowerKeeper.apk back into its source partition.
+
+    This function takes the recompiled PowerKeeper.apk from work_dir and moves
+    it back to its original location. The original location is searched in
+    both the ``system`` and ``system_ext`` partitions (each with both
+    nested and direct layouts) because the partition layout differs
+    between HyperOS versions and ROM sources.
+
+    Args:
+        project_dir: Project directory containing partition folders (system, system_ext, etc.)
+        work_dir: Working directory where the rebuilt PowerKeeper.apk is located
+
+    Returns:
+        True if restore successful, False otherwise
+    """
+    import shutil
+    import glob
+
+    POWERKEEPER_APK_NAME = "PowerKeeper.apk"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+
+    rebuilt_apk = os.path.join(work_dir, POWERKEEPER_APK_NAME)
+    apk_editor_in_workdir = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+
+    if not os.path.isfile(rebuilt_apk):
+        print(f"\n[ERROR] Không tìm thấy APK đã build lại tại {rebuilt_apk}")
+        return False
+
+    # PowerKeeper can live in either ``system`` (older layout) or
+    # ``system_ext`` (newer split-system layout). Build an ordered list
+    # of candidate roots covering both nested (``<part>/<part>``) and
+    # direct (``<part>``) layouts for each partition.
+    partition_roots = []
+    for part in ("system", "system_ext"):
+        for root in (
+            os.path.join(project_dir, part, part),
+            os.path.join(project_dir, part),
+        ):
+            if os.path.isdir(root) and root not in partition_roots:
+                partition_roots.append(root)
+
+    if not partition_roots:
+        print(f"\n[ERROR] Không tìm thấy partition system/system_ext để khôi phục {POWERKEEPER_APK_NAME}")
+        return False
+
+    # Find PowerKeeper.apk across the candidate roots.
+    target_apk = None
+    for root in partition_roots:
+        pattern = os.path.join(root, "**", POWERKEEPER_APK_NAME)
+        apk_candidates = sorted(glob.glob(pattern, recursive=True))
+        if apk_candidates:
+            target_apk = apk_candidates[0]
+            break
+
+    if target_apk is None:
+        print(f"\n[ERROR] Không tìm thấy đích {POWERKEEPER_APK_NAME} trong system hoặc system_ext để ghi đè")
+        return False
+
+    try:
+        # Remove old apk if exists
+        if os.path.exists(target_apk):
+            try:
+                os.remove(target_apk)
+            except Exception:
+                pass
+
+        # Move rebuilt apk to target location
+        shutil.move(rebuilt_apk, target_apk)
+        print(f"\n[OK] Đã di chuyển {POWERKEEPER_APK_NAME} mới build -> {target_apk}")
+
+        # Clean up APKEditor.jar if exists in work_dir
+        if os.path.exists(apk_editor_in_workdir):
+            try:
+                os.remove(apk_editor_in_workdir)
+                print(f"\n[OK] Đã xóa file tạm: {apk_editor_in_workdir}")
+            except Exception:
+                print(f"\n[WARN] Không xóa được file tạm: {apk_editor_in_workdir}")
+
+        return True
+
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi khôi phục {POWERKEEPER_APK_NAME} về system/system_ext: {exc}")
+        return False
+
+
+def _handle_max_fps(work_dir: str, settings) -> None:
+    """Stage ``ForceMaxFps.smali`` into the decompiled PowerKeeper source tree.
+
+    Copies the canonical smali patch from ``<project>/bin/maxfps/ForceMaxFps.smali``
+    into ``<work_dir>/PowerKeeper_apk_src/smali/classes/com/miui/powerkeeper/utils/ForceMaxFps.smali``,
+    creating any missing parent directories. The class is then picked up
+    automatically when :func:`recompile_powerkeeper_apk` rebuilds the APK.
+
+    Routed by :data:`_powerkeeper_handlers` after :func:`export_and_decompile_powerkeeper`
+    has decompiled PowerKeeper.apk.
+
+    Args:
+        work_dir: Working directory containing ``PowerKeeper_apk_src``
+        settings: Settings object (unused but required by handler signature)
+    """
+    FORCE_MAX_FPS_FILENAME = "ForceMaxFps.smali"
+    POWERKEEPER_APK_SRC_DIR_NAME = "PowerKeeper_apk_src"
+
+    print("\n[INFO] Đang copy ForceMaxFps.smali vào PowerKeeper_apk_src ...")
+
+    src_path = os.path.join(cwd_path, 'bin', 'maxfps', FORCE_MAX_FPS_FILENAME)
+    if not os.path.isfile(src_path):
+        print(f"\n[ERROR] Không tìm thấy file nguồn: {src_path}")
+        return
+
+    apk_src_dir = os.path.join(work_dir, POWERKEEPER_APK_SRC_DIR_NAME)
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir}. Hãy chạy export + decompile PowerKeeper trước")
+        return
+
+    dest_path = os.path.join(
+        apk_src_dir,
+        "smali",
+        "classes",
+        "com",
+        "miui",
+        "powerkeeper",
+        "utils",
+        FORCE_MAX_FPS_FILENAME,
+    )
+
+    try:
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        shutil.copy2(src_path, dest_path)
+        print(f"\n[OK] Đã copy {FORCE_MAX_FPS_FILENAME} -> {dest_path}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {FORCE_MAX_FPS_FILENAME} vào {dest_path}: {exc}")
+
+    # === Patch DisplayFrameSetting.setScreenEffect(II)V to short-circuit when ForceMaxFps is on ===
+    display_setting_file = _find_smali(apk_src_dir, "DisplayFrameSetting.smali")
+    if display_setting_file is None:
+        print(f"\n[WARN] Không tìm thấy DisplayFrameSetting.smali trong {apk_src_dir} - bỏ qua patch setScreenEffect")
+    else:
+        _patch_display_frame_setting_set_screen_effect(display_setting_file)
+
+    # === Patch ThermalManager to disable thermal warning dialog while ForceMaxFps is on ===
+    thermal_manager_file = _find_smali(apk_src_dir, "ThermalManager.smali")
+    if thermal_manager_file is None:
+        print(f"\n[WARN] Không tìm thấy ThermalManager.smali trong {apk_src_dir} - bỏ qua patch thermal threshold")
+    else:
+        _patch_thermal_manager_dialog_threshold(thermal_manager_file)
+
+    # === Patch DisplayDfpsHandler.onForegroundChanged(...)V to early-return while ForceMaxFps is on ===
+    #dfps_handler_file = _find_smali(apk_src_dir, "DisplayDfpsHandler.smali")
+    #if dfps_handler_file is None:
+        #print(f"\n[WARN] Không tìm thấy DisplayDfpsHandler.smali trong {apk_src_dir} - bỏ qua patch onForegroundChanged")
+    #else:
+        #_patch_display_dfps_foreground_changed(dfps_handler_file)
+
+
+def _handle_max_fps_systemui(work_dir: str, settings) -> None:
+    """Stage SystemUI-namespaced ``ForceMaxFps.smali`` and patch
+    ``ThermalController$showThermalToast$1.run()V`` before SystemUI recompiles.
+
+    Routed by :data:`_systemui_handlers` when ``max_fps == '1'``.
+    """
+    miui_system_ui_src_dir = os.path.join(work_dir, "MiuiSystemUI_apk_src")
+    if not os.path.isdir(miui_system_ui_src_dir):
+        print(f"\n[WARN] Không tìm thấy thư mục {miui_system_ui_src_dir} - bỏ qua patch MaxFPS SystemUI")
+        return
+
+    _stage_systemui_force_max_fps(miui_system_ui_src_dir)
+
+    thermal_toast_file = _find_smali(miui_system_ui_src_dir, "ThermalController$showThermalToast$1.smali")
+    if thermal_toast_file is None:
+        print(f"\n[WARN] Không tìm thấy ThermalController$showThermalToast$1.smali trong {miui_system_ui_src_dir} - bỏ qua patch toast")
+    else:
+        _patch_thermal_toast_run(thermal_toast_file)
+
+
+def _patch_display_frame_setting_set_screen_effect(file_path: str) -> bool:
+    """Patch ``setScreenEffect(II)V`` in ``DisplayFrameSetting.smali``.
+
+    Inserts an early-return guard at the top of ``setScreenEffect(II)V``
+    (right after ``.locals`` / ``.registers``) whenever
+    ``ForceMaxFps.isForceMaxFps(mContext)`` returns true, skipping both the
+    ``thermal_limit_refresh_rate`` System property update and
+    ``DisplayFeatureManager.setScreenEffect``. Uses only ``v0`` (keeping
+    ``p0``/``p1``/``p2`` untouched).
+
+    Idempotent: skips if ``# force_max_fps_patched_v2`` or
+    ``ForceMaxFps;->isForceMaxFps`` is already present in the method body.
+    """
+    import re as _re
+
+    method_pattern = _re.compile(
+        r"\.method[^\n()]*\bsetScreenEffect\(II\)V\b",
+        _re.MULTILINE,
+    )
+    end_method_pattern = _re.compile(r"^\s*\.end\s+method", _re.MULTILINE)
+    locals_pattern = _re.compile(r"^([ \t]*)\.(locals|registers)[ \t]+(\d+)", _re.MULTILINE)
+
+    patch_marker = "force_max_fps_patched_v2"
+    insert_block = (
+        "\n"
+        f"    # {patch_marker}\n"
+        "    iget-object v0, p0, Lcom/miui/powerkeeper/statemachine/DisplayFrameSetting;->mContext:Landroid/content/Context;\n"
+        "\n"
+        "    invoke-static {v0}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "\n"
+        "    move-result v0\n"
+        "\n"
+        "    if-eqz v0, :cond_fmf_orig\n"
+        "\n"
+        "    return-void\n"
+        "\n"
+        "    :cond_fmf_orig\n"
+    )
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    method_match = method_pattern.search(content)
+    if method_match is None:
+        print(f"\n[WARN] Không tìm thấy method setScreenEffect(II)V trong {os.path.basename(file_path)}")
+        return False
+
+    method_start = method_match.end()
+    end_match = end_method_pattern.search(content, method_start)
+    if end_match is None:
+        print(f"\n[WARN] Không tìm thấy .end method sau setScreenEffect(II)V trong {os.path.basename(file_path)}")
+        return False
+
+    method_end = end_match.start()
+    method_body = content[method_start:method_end]
+
+    if patch_marker in method_body or "ForceMaxFps;->isForceMaxFps" in method_body:
+        print(f"\n[OK] Bỏ qua {os.path.basename(file_path)}: setScreenEffect(II)V đã được patch trước đó")
+        return True
+
+    dir_match = locals_pattern.search(method_body)
+    if dir_match is None:
+        print(f"\n[WARN] Không tìm thấy .locals/.registers trong setScreenEffect(II)V của {os.path.basename(file_path)}")
+        return False
+
+    indent, kind, count = dir_match.group(1), dir_match.group(2), int(dir_match.group(3))
+    min_count = 1 if kind == "locals" else 4
+    new_dir = f"{indent}.{kind} {max(count, min_count)}"
+    final_body = (
+        method_body[:dir_match.start()]
+        + new_dir
+        + "\n"
+        + insert_block
+        + method_body[dir_match.end():]
+    )
+
+    new_content = content[:method_start] + final_body + content[method_end:]
+
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write(new_content)
+        print(f"\n[OK] Đã patch setScreenEffect(II)V trong {os.path.basename(file_path)}")
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+
+def _patch_thermal_manager_dialog_threshold(file_path: str) -> bool:
+    """Patch thermal-warning dialog thresholds in ``ThermalManager.getThermalParams()V``.
+
+    Bumps ``.locals`` to at least ``6`` (or ``.registers`` to ``7``) so scratch
+    register ``v5`` never clobbers ``v2`` or ``v3`` (which hold the default
+    threshold arguments for ``SimpleSettings$Misc.getInt``). Forces ``v0`` to
+    ``0x7fffffff`` before each threshold ``iput`` when ``ForceMaxFps`` is on.
+    """
+    import re as _re
+
+    patches = [
+        {
+            "marker": "force_max_fps_thermal_patched_v2",
+            "ok_label": "mAllowedShowDialogBatteryTempThreshhold",
+            "skip_label": "thermal threshold đã được patch trước đó",
+            "target_iput": (
+                "iput v0, p0, "
+                "Lcom/miui/powerkeeper/feedbackcontrol/ThermalManager;"
+                "->mAllowedShowDialogBatteryTempThreshhold:I"
+            ),
+            "insert_block": (
+                "    iget-object v5, p0, "
+                "Lcom/miui/powerkeeper/feedbackcontrol/ThermalManager;"
+                "->mContext:Landroid/content/Context;\n"
+                "\n"
+                "    invoke-static {v5}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+                "\n"
+                "    move-result v5\n"
+                "\n"
+                "    if-eqz v5, :cond_dlg_norm\n"
+                "\n"
+                "    const v0, 0x7fffffff\n"
+                "\n"
+                "    :cond_dlg_norm\n"
+            ),
+        },
+        {
+            "marker": "force_max_fps_bench_thermal_patched_v2",
+            "ok_label": "mAllowedShowBenchmarkDialogBatteryTempThreshhold",
+            "skip_label": "benchmark thermal threshold đã được patch trước đó",
+            "target_iput": (
+                "iput v0, p0, "
+                "Lcom/miui/powerkeeper/feedbackcontrol/ThermalManager;"
+                "->mAllowedShowBenchmarkDialogBatteryTempThreshhold:I"
+            ),
+            "insert_block": (
+                "    iget-object v5, p0, "
+                "Lcom/miui/powerkeeper/feedbackcontrol/ThermalManager;"
+                "->mContext:Landroid/content/Context;\n"
+                "\n"
+                "    invoke-static {v5}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+                "\n"
+                "    move-result v5\n"
+                "\n"
+                "    if-eqz v5, :cond_bench_norm\n"
+                "\n"
+                "    const v0, 0x7fffffff\n"
+                "\n"
+                "    :cond_bench_norm\n"
+            ),
+        },
+    ]
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    method_match = _re.search(r"\.method[^\n]*\bgetThermalParams\(\)V", content)
+    if method_match is None:
+        print(f"\n[WARN] Không tìm thấy getThermalParams()V trong {os.path.basename(file_path)}")
+        return False
+
+    method_start = method_match.end()
+    end_match = _re.search(r"^\s*\.end\s+method", content[method_start:], _re.MULTILINE)
+    if end_match is None:
+        print(f"\n[WARN] Không tìm thấy .end method sau getThermalParams()V trong {os.path.basename(file_path)}")
+        return False
+
+    method_end = method_start + end_match.start()
+    body = content[method_start:method_end]
+    original_body = body
+
+    need_bump = False
+    for patch in patches:
+        if patch["marker"] in body:
+            print(f"\n[OK] Bỏ qua {os.path.basename(file_path)}: {patch['skip_label']}")
+            continue
+
+        target_idx = body.find(patch["target_iput"])
+        if target_idx == -1:
+            field_name = patch["target_iput"].rsplit("->", 1)[-1]
+            print(f"\n[WARN] Không tìm thấy dòng iput {field_name} trong {os.path.basename(file_path)}")
+            continue
+
+        line_start = body.rfind("\n", 0, target_idx) + 1
+        body = (
+            body[:line_start]
+            + patch["insert_block"]
+            + f"    # {patch['marker']}\n"
+            + body[line_start:]
+        )
+        need_bump = True
+        print(f"\n[OK] Đã patch {patch['ok_label']} trong {os.path.basename(file_path)}")
+
+    if not need_bump or body == original_body:
+        return True
+
+    def _bump(m):
+        indent, kind, cnt = m.group(1), m.group(2), int(m.group(3))
+        min_cnt = 6 if kind == "locals" else 7
+        return f"{indent}.{kind} {max(cnt, min_cnt)}"
+
+    body, bumped = _re.subn(r"^([ \t]*)\.(locals|registers)[ \t]+(\d+)", _bump, body, count=1, flags=_re.MULTILINE)
+    if bumped == 0:
+        print(f"\n[WARN] Không tìm thấy .locals/.registers trong getThermalParams()V của {os.path.basename(file_path)}")
+        return False
+
+    new_content = content[:method_start] + body + content[method_end:]
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write(new_content)
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+
+def _patch_thermal_toast_run(file_path: str) -> bool:
+    """Patch ``run()V`` in ``ThermalController$showThermalToast$1.smali``.
+
+    Injects an early-return guard immediately after ``.locals`` / ``.registers``
+    (at the top of ``run()V``, before the toast is created/shown) checking
+    ``Lcom/android/systemui/util/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z``.
+    Uses only ``v0`` within ``.locals >= 2``.
+
+    Idempotent: skips if ``# force_max_fps_toast_patched_v2`` or
+    ``ForceMaxFps;->isForceMaxFps`` is already in the method body.
+    """
+    import re as _re
+
+    patch_marker = "force_max_fps_toast_patched_v2"
+    method_pattern = _re.compile(r"\.method[^\n()]*\brun\(\)V\b", _re.MULTILINE)
+    end_method_pattern = _re.compile(r"^\s*\.end\s+method", _re.MULTILINE)
+    locals_pattern = _re.compile(r"^([ \t]*)\.(locals|registers)[ \t]+(\d+)", _re.MULTILINE)
+
+    inject_block = (
+        "\n"
+        f"    # {patch_marker}\n"
+        "    iget-object v0, p0, Lcom/android/systemui/controlcenter/policy/ThermalController$showThermalToast$1;->this$0:Lcom/android/systemui/controlcenter/policy/ThermalController;\n"
+        "\n"
+        "    if-eqz v0, :cond_run_norm\n"
+        "\n"
+        "    iget-object v0, v0, Lcom/android/systemui/controlcenter/policy/ThermalController;->context:Landroid/content/Context;\n"
+        "\n"
+        "    invoke-static {v0}, Lcom/android/systemui/util/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "\n"
+        "    move-result v0\n"
+        "\n"
+        "    if-eqz v0, :cond_run_norm\n"
+        "\n"
+        "    return-void\n"
+        "\n"
+        "    :cond_run_norm\n"
+    )
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    method_match = method_pattern.search(content)
+    if method_match is None:
+        print(f"\n[WARN] Không tìm thấy method run()V trong {os.path.basename(file_path)}")
+        return False
+
+    method_start = method_match.end()
+    end_match = end_method_pattern.search(content, method_start)
+    if end_match is None:
+        print(f"\n[WARN] Không tìm thấy .end method sau run()V trong {os.path.basename(file_path)}")
+        return False
+
+    method_end = end_match.start()
+    method_body = content[method_start:method_end]
+
+    if patch_marker in method_body or "ForceMaxFps;->isForceMaxFps" in method_body:
+        print(f"\n[OK] Bỏ qua {os.path.basename(file_path)}: run()V đã được patch trước đó")
+        return True
+
+    dir_match = locals_pattern.search(method_body)
+    if dir_match is None:
+        print(f"\n[WARN] Không tìm thấy .locals/.registers trong run()V của {os.path.basename(file_path)}")
+        return False
+
+    indent, kind, count = dir_match.group(1), dir_match.group(2), int(dir_match.group(3))
+    min_count = 2 if kind == "locals" else 3
+    new_dir = f"{indent}.{kind} {max(count, min_count)}"
+    final_body = (
+        method_body[:dir_match.start()]
+        + new_dir
+        + "\n"
+        + inject_block
+        + method_body[dir_match.end():]
+    )
+
+    new_content = content[:method_start] + final_body + content[method_end:]
+
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write(new_content)
+        print(f"\n[OK] Đã patch run()V trong {os.path.basename(file_path)}")
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+
+def _patch_display_dfps_foreground_changed(file_path: str) -> bool:
+    """Patch ``onForegroundChanged(Lmiui/process/ForegroundInfo;)V`` in ``DisplayDfpsHandler.smali``.
+
+    Right after the method's ``.locals`` / ``.registers`` directive, inject a
+    ForceMaxFps guard that returns early if max-FPS is active (using ``v0`` and
+    ensuring ``.locals >= 1`` / ``.registers >= 3``). The original method body
+    continues unchanged at label ``:ur_force_max_continue``.
+    """
+    import re as _re
+
+    patch_marker = "force_max_fps_dfps_foreground_patched_v1"
+    method_pattern = _re.compile(
+        r"\.method[^\n]*\bonForegroundChanged\(Lmiui/process/ForegroundInfo;\)V\b",
+        _re.MULTILINE,
+    )
+    end_method_pattern = _re.compile(r"^\s*\.end\s+method", _re.MULTILINE)
+    locals_pattern = _re.compile(r"^([ \t]*)\.(locals|registers)[ \t]+(\d+)", _re.MULTILINE)
+
+    inject_bundle = (
+        "\n"
+        f"    # {patch_marker}\n"
+        "\n"
+        "    iget-object v0, p0, Lcom/miui/powerkeeper/statemachine/DisplayDfpsHandler;->mContext:Landroid/content/Context;\n"
+        "\n"
+        "    invoke-static {v0}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "\n"
+        "    move-result v0\n"
+        "\n"
+        "    if-eqz v0, :ur_force_max_continue\n"
+        "\n"
+        "    return-void\n"
+        "\n"
+        "    :ur_force_max_continue\n"
+    )
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    method_match = method_pattern.search(content)
+    if method_match is None:
+        print(
+            f"\n[WARN] Không tìm thấy method onForegroundChanged(Lmiui/process/ForegroundInfo;)V "
+            f"trong {os.path.basename(file_path)}"
+        )
+        return False
+
+    method_start = method_match.end()
+    end_match = end_method_pattern.search(content, method_start)
+    if end_match is None:
+        print(
+            f"\n[WARN] Không tìm thấy .end method sau onForegroundChanged trong "
+            f"{os.path.basename(file_path)}"
+        )
+        return False
+
+    method_end = end_match.start()
+    method_body = content[method_start:method_end]
+
+    if patch_marker in method_body or "ForceMaxFps;->isForceMaxFps" in method_body:
+        print(
+            f"\n[OK] Bỏ qua {os.path.basename(file_path)}: onForegroundChanged đã được patch trước đó"
+        )
+        return True
+
+    dir_match = locals_pattern.search(method_body)
+    if dir_match is None:
+        print(
+            f"\n[WARN] Không tìm thấy dòng .locals/.registers trong onForegroundChanged của "
+            f"{os.path.basename(file_path)}"
+        )
+        return False
+
+    indent, kind, count = dir_match.group(1), dir_match.group(2), int(dir_match.group(3))
+    min_count = 1 if kind == "locals" else 3
+    new_dir = f"{indent}.{kind} {max(count, min_count)}"
+    new_body = (
+        method_body[:dir_match.start()]
+        + new_dir
+        + inject_bundle
+        + method_body[dir_match.end():]
+    )
+
+    new_content = content[:method_start] + new_body + content[method_end:]
+
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write(new_content)
+        print(
+            f"\n[OK] Đã patch onForegroundChanged trong {os.path.basename(file_path)}"
+        )
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+
+def recompile_provision_apk(work_dir: str, project_dir: str = None) -> bool:
+    """Rebuild Provision.apk from decompiled source directory.
+    
+    This function recompiles the Provision.apk from the Provision_apk_src directory
+    using APKEditor.jar, then removes the source directory after successful build.
+    
+    Args:
+        work_dir: Working directory containing Provision_apk_src and APKEditor.jar
+        project_dir: Project directory to read SDK version (defaults to work_dir)
+        
+    Returns:
+        True if recompilation successful, False otherwise
+    """
+    import subprocess
+    import shutil
+    
+    PROVISION_APK_NAME = "Provision.apk"
+    PROVISION_APK_SRC_DIR_NAME = "Provision_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir or work_dir)
+    
+    print("\n[INFO] Đang recompile Provision.apk...")
+    
+    apk_src_dir = os.path.join(work_dir, PROVISION_APK_SRC_DIR_NAME)
+    output_apk = os.path.join(work_dir, PROVISION_APK_NAME)
+    
+    # Find APKEditor.jar - check work_dir first, then cwd_path
+    apk_editor_jar = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+    if not os.path.isfile(apk_editor_jar):
+        apk_editor_jar = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để build lại APK")
+        return False
+    
+    if not os.path.isfile(apk_editor_jar):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_jar}")
+        return False
+    
+    try:
+        if os.path.exists(output_apk):
+            os.remove(output_apk)
+        
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_jar,
+            "b",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            apk_src_dir,
+            "-o",
+            output_apk,
+        ]
+        
+        print(f"\n[INFO] Đang build lại {PROVISION_APK_NAME} từ {PROVISION_APK_SRC_DIR_NAME}...")
+        result = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=work_dir
+        )
+        
+        if not os.path.isfile(output_apk):
+            print(f"\n[ERROR] Build lại thất bại: không tạo được file output")
+            return False
+        
+        print(f"\n[OK] Build lại thành công -> {output_apk}")
+        
+        # Remove source directory after successful build
+        try:
+            shutil.rmtree(apk_src_dir, ignore_errors=True)
+            print(f"\n[OK] Đã xóa thư mục source tạm: {apk_src_dir}")
+        except Exception:
+            print(f"\n[WARN] Không xóa được thư mục source tạm: {apk_src_dir}")
+        
+        return True
+    
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        if err:
+            print(f"\n[ERROR] Lỗi khi build lại {PROVISION_APK_NAME}: {err}")
+        else:
+            print(f"\n[ERROR] Lỗi khi build lại {PROVISION_APK_NAME} (exit code {exc.returncode})")
+        return False
+    
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi build lại {PROVISION_APK_NAME}: {exc}")
+        return False
+
+
+def restore_recompiled_provision_to_project(project_dir: str, work_dir: str) -> bool:
+    """Move the newly built Provision.apk back into system_ext partition.
+    
+    This function takes the recompiled Provision.apk from work_dir and moves it
+    back to the original location in the system_ext partition.
+    
+    Args:
+        project_dir: Project directory containing partition folders (system_ext, etc.)
+        work_dir: Working directory where the rebuilt Provision.apk is located
+        
+    Returns:
+        True if restore successful, False otherwise
+    """
+    import shutil
+    import glob
+    
+    PROVISION_APK_NAME = "Provision.apk"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    
+    rebuilt_apk = os.path.join(work_dir, PROVISION_APK_NAME)
+    apk_editor_in_workdir = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+    
+    if not os.path.isfile(rebuilt_apk):
+        print(f"\n[ERROR] Không tìm thấy APK đã build lại tại {rebuilt_apk}")
+        return False
+    
+    # Find system_ext partition root
+    # Try nested first: project_dir/system_ext/system_ext
+    # Then direct: project_dir/system_ext
+    system_ext_nested = os.path.join(project_dir, "system_ext", "system_ext")
+    system_ext_direct = os.path.join(project_dir, "system_ext")
+    
+    if os.path.isdir(system_ext_nested):
+        system_ext_root = system_ext_nested
+    elif os.path.isdir(system_ext_direct):
+        system_ext_root = system_ext_direct
+    else:
+        print("\n[ERROR] Không tìm thấy partition system_ext để khôi phục Provision.apk")
+        return False
+    
+    # Find Provision.apk in system_ext
+    pattern = os.path.join(system_ext_root, "**", PROVISION_APK_NAME)
+    apk_candidates = sorted(glob.glob(pattern, recursive=True))
+    
+    if not apk_candidates:
+        print("\n[ERROR] Không tìm thấy đích Provision.apk trong system_ext để ghi đè")
+        return False
+    
+    target_apk = apk_candidates[0]
+    
+    try:
+        # Remove old apk if exists
+        if os.path.exists(target_apk):
+            try:
+                os.remove(target_apk)
+            except Exception:
+                pass
+        
+        # Move rebuilt apk to target location
+        shutil.move(rebuilt_apk, target_apk)
+        print(f"\n[OK] Đã di chuyển {PROVISION_APK_NAME} mới build -> {target_apk}")
+        
+        # Clean up APKEditor.jar if exists in work_dir
+        if os.path.exists(apk_editor_in_workdir):
+            try:
+                os.remove(apk_editor_in_workdir)
+                print(f"\n[OK] Đã xóa file tạm: {apk_editor_in_workdir}")
+            except Exception:
+                print(f"\n[WARN] Không xóa được file tạm: {apk_editor_in_workdir}")
+        
+        return True
+        
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi khôi phục {PROVISION_APK_NAME} về system_ext: {exc}")
+        return False
+
+
+def recompile_setting_apk(work_dir: str, project_dir: str = None) -> bool:
+    """Rebuild Settings.apk from decompiled source directory.
+    
+    This function recompiles the Settings.apk from the Settings_apk_src directory
+    using APKEditor.jar, then removes the source directory after successful build.
+    
+    Args:
+        work_dir: Working directory containing Settings_apk_src and APKEditor.jar
+        project_dir: Project directory to read SDK version (defaults to work_dir)
+        
+    Returns:
+        True if recompilation successful, False otherwise
+    """
+    import subprocess
+    import shutil
+    
+    SETTINGS_APK_NAME = "Settings.apk"
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir or work_dir)
+    
+    print("\n[INFO] Đang recompile Settings.apk...")
+    
+    apk_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    output_apk = os.path.join(work_dir, SETTINGS_APK_NAME)
+    
+    # Find APKEditor.jar - check work_dir first, then cwd_path/bin/apktool
+    apk_editor_jar = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+    if not os.path.isfile(apk_editor_jar):
+        apk_editor_jar = os.path.join(cwd_path, 'bin', 'apktool', APK_EDITOR_JAR_NAME)
+    
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để build lại APK")
+        return False
+    
+    if not os.path.isfile(apk_editor_jar):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_jar}")
+        return False
+    
+    try:
+        # Remove old output if exists
+        if os.path.exists(output_apk):
+            try:
+                os.remove(output_apk)
+            except Exception:
+                pass
+        
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_jar,
+            "b",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            apk_src_dir,
+            "-o",
+            output_apk,
+        ]
+        
+        print(f"\n[INFO] Đang build lại {SETTINGS_APK_NAME} từ {SETTINGS_APK_SRC_DIR_NAME}...")
+        result = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=work_dir
+        )
+        
+        if not os.path.isfile(output_apk):
+            print(f"\n[ERROR] Build lại thất bại: không tạo được file output")
+            return False
+        
+        print(f"\n[OK] Build lại thành công -> {output_apk}")
+        
+        # Remove source directory after successful build
+        try:
+            shutil.rmtree(apk_src_dir, ignore_errors=True)
+            print(f"\n[OK] Đã xóa thư mục source tạm: {apk_src_dir}")
+        except Exception:
+            print(f"\n[WARN] Không xóa được thư mục source tạm: {apk_src_dir}")
+        
+        return True
+    
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        if err:
+            print(f"\n[ERROR] Lỗi khi build lại {SETTINGS_APK_NAME}: {err}")
+        else:
+            print(f"\n[ERROR] Lỗi khi build lại {SETTINGS_APK_NAME} (exit code {exc.returncode})")
+        return False
+    
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi build lại {SETTINGS_APK_NAME}: {exc}")
+        return False
+
+def restore_recompiled_settings_to_project(project_dir: str, work_dir: str) -> bool:
+    """Move the newly built Settings.apk back into system_ext partition.
+    
+    This function takes the recompiled Settings.apk from work_dir and moves it
+    back to the original location in the system_ext partition.
+    
+    Args:
+        project_dir: Project directory containing partition folders (system_ext, etc.)
+        work_dir: Working directory where the rebuilt Settings.apk is located
+        
+    Returns:
+        True if restore successful, False otherwise
+    """
+    import shutil
+    import glob
+    
+    SETTINGS_APK_NAME = "Settings.apk"
+    
+    rebuilt_apk = os.path.join(work_dir, SETTINGS_APK_NAME)
+    if not os.path.isfile(rebuilt_apk):
+        print(f"\n[ERROR] Không tìm thấy APK đã build lại tại {rebuilt_apk}")
+        return False
+    
+    # Find system_ext partition root
+    # Try nested first: project_dir/system_ext/system_ext
+    # Then direct: project_dir/system_ext
+    system_ext_nested = os.path.join(project_dir, "system_ext", "system_ext")
+    system_ext_direct = os.path.join(project_dir, "system_ext")
+    
+    if os.path.isdir(system_ext_nested):
+        system_ext_root = system_ext_nested
+    elif os.path.isdir(system_ext_direct):
+        system_ext_root = system_ext_direct
+    else:
+        print("\n[ERROR] Không tìm thấy partition system_ext để khôi phục Settings.apk")
+        return False
+    
+    # Find Settings.apk in system_ext
+    pattern = os.path.join(system_ext_root, "**", SETTINGS_APK_NAME)
+    apk_candidates = sorted(glob.glob(pattern, recursive=True))
+    
+    if not apk_candidates:
+        print("\n[ERROR] Không tìm thấy đích Settings.apk trong system_ext để ghi đè")
+        return False
+    
+    target_apk = apk_candidates[0]
+    
+    try:
+        # Remove old apk if exists
+        if os.path.exists(target_apk):
+            try:
+                os.remove(target_apk)
+            except Exception:
+                pass
+        
+        # Move rebuilt apk to target location
+        shutil.move(rebuilt_apk, target_apk)
+        print(f"\n[OK] Đã di chuyển {SETTINGS_APK_NAME} mới build -> {target_apk}")
+        return True
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi khôi phục {SETTINGS_APK_NAME} về system_ext: {exc}")
+        return False
+
+
+
+def _handle_thermal_manager(work_dir: str, settings) -> None:
+    """Stage ``ThermalHook*.smali`` from ``bin/themal/thermalzk`` into PowerKeeper.
+
+    Copies the entire ``thermalzk`` directory — ``ThermalHook.smali`` plus its
+    inner-class variants (``ThermalHook$1.smali`` ... ``ThermalHook$5$1.smali``)
+    — from ``<project>/bin/themal/thermalzk/`` into
+    ``<work_dir>/PowerKeeper_apk_src/smali/classes/com/thermalzk/`` so the
+    classes land under package ``Lcom/thermalzk/`` (matching the ``.class``
+    declaration in each smali file). The classes are picked up automatically
+    when :func:`recompile_powerkeeper_apk` rebuilds the APK.
+
+    Routed by :data:`_powerkeeper_handlers` when the ``thermal_manager``
+    setting is enabled, after :func:`export_and_decompile_powerkeeper` has
+    decompiled PowerKeeper.apk.
+
+    Args:
+        work_dir: Working directory containing ``PowerKeeper_apk_src``.
+        settings: Settings object (unused but required by handler signature).
+    """
+    THERMAL_PKG_NAME = "thermalzk"
+    POWERKEEPER_APK_SRC_DIR_NAME = "PowerKeeper_apk_src"
+
+    print("\n[INFO] Đang copy thư mục thermalzk vào PowerKeeper_apk_src ...")
+
+    src_dir = os.path.join(cwd_path, "bin", "themal", THERMAL_PKG_NAME)
+    if not os.path.isdir(src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục nguồn: {src_dir}")
+        return
+
+    apk_src_dir = os.path.join(work_dir, POWERKEEPER_APK_SRC_DIR_NAME)
+    if os.path.isdir(apk_src_dir) is False:
+        print(
+            f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir}. "
+            f"Hãy chạy export + decompile PowerKeeper trước"
+        )
+        return
+
+    dest_dir = os.path.join(
+        apk_src_dir,
+        "smali",
+        "classes",
+        "com",
+        THERMAL_PKG_NAME,
+    )
+
+    src_files = [
+        f for f in os.listdir(src_dir)
+        if os.path.isfile(os.path.join(src_dir, f))
+    ]
+    if not src_files:
+        print(f"\n[WARN] Thư mục nguồn {src_dir} rỗng - không có file nào để copy")
+        return
+
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {src_dir} -> {dest_dir}: {exc}")
+        return
+
+    print(
+        f"\n[OK] Đã copy {len(src_files)} file(s) từ {src_dir} -> {dest_dir}"
+    )
+
+    # === Add public zkContext field to PowerKeeperApplication for ThermalHook to access ===
+    powerkeeper_app_file = _find_smali(apk_src_dir, "PowerKeeperApplication.smali")
+    if powerkeeper_app_file is None:
+        print(
+            f"\n[WARN] Không tìm thấy PowerKeeperApplication.smali trong {apk_src_dir} - bỏ qua patch zkContext"
+        )
+    else:
+        _patch_powerkeeper_application_zk_context(powerkeeper_app_file)
+        _patch_powerkeeper_application_oncreate(powerkeeper_app_file)
+
+
+def _patch_powerkeeper_application_zk_context(file_path: str) -> bool:
+    """Add ``zkContext`` static field to ``PowerKeeperApplication.smali``.
+
+    Locates the line
+    ``.field private static c:Landroid/content/Context;``
+    and inserts ``.field public static zkContext:Landroid/content/Context;``
+    directly underneath it. The new public field gives the ``ThermalHook``
+    classes staged by :func:`_handle_thermal_manager` a static handle to
+    the application ``Context``.
+
+    Idempotent: if the ``zkContext`` field is already present the call is
+    a no-op and reports ``[OK] Bỏ qua ... đã patch zkContext trước đó``.
+    """
+    import re as _re
+
+    target_field = ".field private static c:Landroid/content/Context;"
+    new_field = ".field public static zkContext:Landroid/content/Context;"
+    marker_field = "zkContext:Landroid/content/Context;"
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    if marker_field in content:
+        print(
+            f"\n[OK] Bỏ qua {os.path.basename(file_path)}: đã patch zkContext trước đó"
+        )
+        return True
+
+    if target_field not in content:
+        print(
+            f"\n[WARN] Không tìm thấy '{target_field}' trong "
+            f"{os.path.basename(file_path)} - bỏ qua patch zkContext"
+        )
+        return False
+
+    new_content = content.replace(
+        target_field,
+        f"{target_field}\n{new_field}",
+        1,
+    )
+
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore", newline="\n") as fh:
+            fh.write(new_content)
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+    print(
+        f"\n[OK] Đã thêm '{new_field}' dưới '{target_field}' trong "
+        f"{os.path.basename(file_path)}"
+    )
+    return True
+
+
+def _patch_powerkeeper_application_oncreate(file_path: str) -> bool:
+    """Inject ThermalHook bootstrap calls into ``PowerKeeperApplication.onCreate()V``.
+
+    Two edits are applied inside the ``onCreate()V`` method body:
+
+    1. Below the line
+       ``invoke-super {p0}, Landroid/app/Application;->onCreate()V``
+       insert
+       ``sput-object p0, Lcom/miui/powerkeeper/PowerKeeperApplication;->zkContext:Landroid/content/Context;``
+       so the static ``zkContext`` field declared by
+       :func:`_patch_powerkeeper_application_zk_context` is initialised as
+       soon as the application starts.
+
+    2. Above the last ``return-void`` statement, insert the ThermalHook
+       bootstrap block that reads the cached context and triggers
+       ``ThermalHook.init()``.
+
+    Idempotent: if the ThermalHook bootstrap marker
+    ``Lcom/thermalzk/ThermalHook;->init()V`` is already present the call is
+    a no-op and reports
+    ``[OK] Bỏ qua ... đã patch onCreate()V trước đó``.
+    """
+    import re as _re
+
+    marker_invoke = "Lcom/thermalzk/ThermalHook;->init()V"
+    sput_line = (
+        "    sput-object p0, "
+        "Lcom/miui/powerkeeper/PowerKeeperApplication;"
+        "->zkContext:Landroid/content/Context;"
+    )
+    init_block = (
+        "    sget-object v0, "
+        "Lcom/miui/powerkeeper/PowerKeeperApplication;"
+        "->zkContext:Landroid/content/Context;\n"
+        "    invoke-static {v0}, "
+        "Lcom/thermalzk/ThermalHook;->getInstance("
+        "Landroid/content/Context;"
+        ")Lcom/thermalzk/ThermalHook;\n"
+        "    move-result-object v0\n"
+        "    invoke-virtual {v0}, "
+        "Lcom/thermalzk/ThermalHook;->init()V"
+    )
+    super_invoke = (
+        "invoke-super {p0}, "
+        "Landroid/app/Application;->onCreate()V"
+    )
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    if marker_invoke in content:
+        print(
+            f"\n[OK] Bỏ qua {os.path.basename(file_path)}: "
+            "đã patch onCreate()V trước đó"
+        )
+        return True
+
+    method_pattern = _re.compile(
+        r"\.method[^\n]*\bonCreate\(\)V\b.*?(?=^\.end method)",
+        _re.MULTILINE | _re.DOTALL,
+    )
+    method_match = method_pattern.search(content)
+    if method_match is None:
+        print(
+            f"\n[WARN] Không tìm thấy method onCreate()V trong "
+            f"{os.path.basename(file_path)} - bỏ qua patch onCreate()V"
+        )
+        return False
+
+    method_start = method_match.start()
+    method_end = method_match.end()
+    method_body = content[method_start:method_end]
+
+    # --- Step 1: inject sput-object right below the invoke-super call ---
+    super_pattern = _re.compile(
+        r"^[ \t]*" + _re.escape(super_invoke) + r"[ \t]*$",
+        _re.MULTILINE,
+    )
+    super_match = super_pattern.search(method_body)
+    if super_match is None:
+        print(
+            f"\n[WARN] Không tìm thấy dòng '{super_invoke}' trong onCreate()V của "
+            f"{os.path.basename(file_path)} - bỏ qua patch onCreate()V"
+        )
+        return False
+
+    method_body = (
+        method_body[: super_match.end()]
+        + "\n"
+        + sput_line
+        + method_body[super_match.end():]
+    )
+
+    # --- Step 2: bump .locals N -> N+1 to make room for v0 ---
+    locals_pattern = _re.compile(
+        r"^([ \t]*)\.locals[ \t]+(\d+)\b",
+        _re.MULTILINE,
+    )
+    locals_match = locals_pattern.search(method_body)
+    if locals_match is not None:
+        current = int(locals_match.group(2))
+        new_locals = max(1, current + 1)
+        method_body = locals_pattern.sub(
+            lambda m: f"{m.group(1)}.locals {new_locals}",
+            method_body,
+            count=1,
+        )
+
+    # --- Step 3: inject init block above the last return-void ---
+    last_return_idx = method_body.rfind("return-void")
+    if last_return_idx == -1:
+        print(
+            f"\n[WARN] Không tìm thấy 'return-void' trong onCreate()V của "
+            f"{os.path.basename(file_path)} - bỏ qua patch onCreate()V"
+        )
+        return False
+
+    line_start = method_body.rfind("\n", 0, last_return_idx) + 1
+    method_body = (
+        method_body[:line_start]
+        + init_block
+        + "\n"
+        + method_body[line_start:]
+    )
+
+    new_content = content[:method_start] + method_body + content[method_end:]
+
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore", newline="\n") as fh:
+            fh.write(new_content)
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+    print(
+        f"\n[OK] Đã patch onCreate()V của {os.path.basename(file_path)} - "
+        "inject sput-object + ThermalHook.init()"
+    )
+    return True
+
+
+def _handle_google_services_default(work_dir: str, settings) -> None:
+    """Patch Provision.apk Utils.smali to enable Google Services by default.
+    
+    This handler modifies the setGmsAppEnabledStateForCn method in Utils.smali
+    to change if-eq/if-eqz to if-ne, allowing Google Services to be enabled 
+    by default in China region.
+    
+    The process:
+    1. Export and decompile Provision.apk from system_ext
+    2. Find Utils.smali in Provision_apk_src
+    3. Locate method containing setGmsAppEnabledStateForCn
+    4. Find invoke getApplicationEnabledSetting call
+    5. Change if-eq/if-eqz after move-result to if-ne
+    6. Recompile Provision.apk
+    7. Restore to system_ext
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    import re
+    
+    PROVISION_APK_SRC_DIR_NAME = "Provision_apk_src"
+    
+    print("\n[INFO] Đang patch Provision.apk để bật Google Services mặc định...")
+    
+    # Get project_dir from work_dir
+    project_dir = work_dir
+    
+    # Step 2: Find Utils.smali file
+    apk_src_dir = os.path.join(work_dir, PROVISION_APK_SRC_DIR_NAME)
+    utils_file = os.path.join(
+        apk_src_dir,
+        "smali",
+        "classes",
+        "com",
+        "android",
+        "provision",
+        "Utils.smali"
+    )
+    
+    invoke_pattern = re.compile(
+        r"invoke-virtual \{v0, v\d+\}, "
+        r"Landroid/content/pm/PackageManager;->getApplicationEnabledSetting\(Ljava/lang/String;\)I"
+    )
+    
+    if not os.path.isfile(utils_file):
+        print(f"\n[ERROR] Không tìm thấy file cần patch: {utils_file}")
+        return
+    
+    try:
+        with open(utils_file, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        
+        method_start = -1
+        method_end = -1
+        patched = False
+        
+        for idx, line in enumerate(lines):
+            if line.startswith(".method "):
+                method_start = idx
+                method_end = -1
+                continue
+            
+            if method_start != -1 and ".end method" in line:
+                method_end = idx
+                block_text = "".join(lines[method_start:method_end + 1])
+                if "setGmsAppEnabledStateForCn" not in block_text:
+                    method_start = -1
+                    continue
+                
+                # Found the target method
+                for block_idx in range(method_start, method_end):
+                    if not invoke_pattern.search(lines[block_idx]):
+                        continue
+                    
+                    # Find move-result after invoke
+                    move_result_idx = -1
+                    for scan_idx in range(block_idx + 1, method_end):
+                        if "move-result" in lines[scan_idx]:
+                            move_result_idx = scan_idx
+                            break
+                    
+                    if move_result_idx == -1:
+                        print("\n[WARN] Không tìm thấy move-result sau getApplicationEnabledSetting trong Utils.smali")
+                        return
+                    
+                    # Find and patch if-eq/if-eqz after move-result
+                    for scan_idx in range(move_result_idx + 1, method_end):
+                        if "if-ne" in lines[scan_idx]:
+                            print("\n[OK] Bỏ qua patch Provision Utils: nội dung đã tồn tại.")
+                            patched = True
+                            break
+                        if "if-eq" not in lines[scan_idx]:
+                            continue
+                        
+                        # Patch: replace if-eq or if-eqz with if-ne
+                        lines[scan_idx] = re.sub(r"\bif-eqz?\b", "if-ne", lines[scan_idx], count=1)
+                        with open(utils_file, 'w', encoding='utf-8', errors='ignore') as f:
+                            f.writelines(lines)
+                        print("\n[OK] Đã patch Utils.smali cho setGmsAppEnabledStateForCn")
+                        patched = True
+                        break
+                    
+                    if patched:
+                        break
+                    
+                    print("\n[WARN] Không tìm thấy dòng if-eq/if-eqz sau move-result trong Utils.smali")
+                    return
+                
+                if not patched:
+                    print("\n[WARN] Không tìm thấy lời gọi getApplicationEnabledSetting trong method mục tiêu của Utils.smali")
+                    return
+                break
+        
+        if method_start == -1:
+            print("\n[WARN] Không tìm thấy method chứa setGmsAppEnabledStateForCn trong Utils.smali")
+            return
+            
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch Utils.smali: {exc}")
+
+
+def _handle_replace_logo_hyperur(work_dir: str, settings) -> None:
+    """Replace logo files from bin/logo into Settings_apk_src.
+    
+    This handler copies logo files from bin/logo directory structure into
+    the Settings APK source:
+        - drawable/        -> <settings_src>/resources/package_1/res/drawable/
+        - drawable-night/  -> <settings_src>/resources/package_1/res/drawable-night/
+        - layout/          -> <settings_src>/resources/package_1/res/layout/
+    
+    Each file in bin/logo is copied to overwrite the matching file name
+    in the corresponding target directory within Settings source.
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    
+    print("\n[INFO] Đang thay thế logo cho Settings...")
+    
+    logo_dir = os.path.join(cwd_path, 'bin', 'logo')
+    if not os.path.isdir(logo_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục logo tại {logo_dir}")
+        return
+    
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    if not os.path.isdir(settings_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+    
+    settings_res_dir = os.path.join(settings_src_dir, "resources", "package_1", "res")
+    if not os.path.isdir(settings_res_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục {settings_res_dir}")
+        return
+    
+    replaced_count = 0
+    missing_count = 0
+    skipped_count = 0
+    
+    # Walk through all files in logo directory
+    for root, dirs, files in os.walk(logo_dir):
+        for filename in files:
+            logo_file = os.path.join(root, filename)
+            
+            try:
+                # Get relative path from logo_dir
+                rel_path = os.path.relpath(logo_file, logo_dir)
+                rel_dir = os.path.dirname(rel_path)
+                
+                # Construct target path
+                target_dir = os.path.join(settings_res_dir, rel_dir)
+                target_file = os.path.join(target_dir, filename)
+                
+                if not os.path.isdir(target_dir):
+                    print(f"\n[WARN] Bỏ qua, không tồn tại thư mục đích {target_dir}")
+                    skipped_count += 1
+                    continue
+                
+                if not os.path.isfile(target_file):
+                    print(f"\n[WARN] Bỏ qua, không tìm thấy file trùng tên '{filename}' trong {target_dir}")
+                    missing_count += 1
+                    continue
+                
+                try:
+                    shutil.copy2(logo_file, target_file)
+                    replaced_count += 1
+                    print(f"\n[OK] Đã thay thế {rel_path} -> {target_file}")
+                except Exception as exc:
+                    print(f"\n[ERROR] Lỗi khi thay thế {rel_path} -> {target_file}: {exc}")
+            
+            except Exception as exc:
+                print(f"\n[ERROR] Lỗi khi xử lý {logo_file}: {exc}")
+    
+    print(f"\n[INFO] Tổng số file đã thay thế: {replaced_count} | Bỏ qua (không tìm thấy đích): {missing_count} | Bỏ qua (không có thư mục đích): {skipped_count}")
+
+
+def _resolve_settings_hero_bundle() -> str | None:
+    """Locate ``bin/settings_hero`` across known project root candidates."""
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], "bin", "settings_hero"))
+    _here = os.path.abspath(__file__)
+    base = os.path.dirname(_here)
+    for _ in range(3):
+        candidates.append(os.path.join(base, "bin", "settings_hero"))
+        base = os.path.dirname(base)
+    return next((p for p in candidates if os.path.isdir(p)), None)
+
+
+def _handle_my_device_hero_bg(work_dir: str, settings) -> None:
+    """Install ColorOS-style animated Hero background into My Device (Settings_apk_src).
+
+    Supports both Android 16 (``@id/bgEffectView`` + ``startRuntimeShader(Z)V``)
+    and Android 15 (``@id/renderViewLayout`` + ``startRuntimeShader()V``).
+    """
+    import json as _json
+    import re as _re
+
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    print("\n[INFO] Đang cài đặt nền Hero động cho Thiết bị của tôi...")
+
+    bundle_root = _resolve_settings_hero_bundle()
+    if bundle_root is None:
+        print("\n[ERROR] Không tìm thấy thư mục bin/settings_hero - hủy patch")
+        return
+
+    src_assets_dir = os.path.join(bundle_root, "assets")
+    src_smali_dir = os.path.join(bundle_root, "smali", "com", "android", "settings", "device")
+    required_assets = (
+        "ur_hero_bg.mp4",
+        "ur_hero_first_frame.webp",
+        "ur_hero_last_frame.webp",
+    )
+    missing_assets = [fn for fn in required_assets if not os.path.isfile(os.path.join(src_assets_dir, fn))]
+    if missing_assets or not os.path.isfile(os.path.join(src_smali_dir, "UrHeroBgView.smali")):
+        print(f"\n[ERROR] Thiếu file trong bin/settings_hero (assets={missing_assets}) - hủy patch")
+        return
+
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    if not os.path.isdir(settings_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+
+    layout_path = os.path.join(
+        settings_src_dir, "resources", "package_1", "res", "layout", "layout_my_device_bg.xml"
+    )
+    smali_root = os.path.join(settings_src_dir, "smali")
+    if not os.path.isfile(layout_path) or not os.path.isdir(smali_root):
+        print(f"\n[ERROR] Thiếu layout_my_device_bg.xml hoặc thư mục smali trong {settings_src_dir}")
+        return
+
+    # 1. Copy hero MP4 + poster frames to root/assets/
+    dst_assets_dir = os.path.join(settings_src_dir, "root", "assets")
+    os.makedirs(dst_assets_dir, exist_ok=True)
+    for fn in required_assets:
+        shutil.copy2(os.path.join(src_assets_dir, fn), os.path.join(dst_assets_dir, fn))
+    print(f"\n[OK] Đã copy {len(required_assets)} file hero media -> {dst_assets_dir}")
+
+    # 2. Ensure .mp4 and .webp are stored uncompressed in uncompressed-files.json
+    uncompressed_json = os.path.join(settings_src_dir, "uncompressed-files.json")
+    if os.path.isfile(uncompressed_json):
+        try:
+            with open(uncompressed_json, "r", encoding="utf-8", errors="ignore") as fh:
+                uc_data = _json.load(fh)
+            exts = uc_data.get("extensions")
+            if isinstance(exts, list):
+                changed_uc = False
+                for ext in (".mp4", ".webp"):
+                    if ext not in exts:
+                        exts.append(ext)
+                        changed_uc = True
+                if changed_uc:
+                    exts.sort()
+                    with open(uncompressed_json, "w", encoding="utf-8") as fh:
+                        _json.dump(uc_data, fh, indent=2)
+                    print("\n[OK] Đã bổ sung .mp4/.webp vào uncompressed-files.json")
+        except Exception as exc:
+            print(f"\n[WARN] Không cập nhật được uncompressed-files.json: {exc}")
+
+    # 3. Clean stale UrHeroBgView*.smali across all dex dirs, then copy into highest classes*
+    dex_dirs = []
+    for entry in os.listdir(smali_root):
+        full = os.path.join(smali_root, entry)
+        if not os.path.isdir(full) or not entry.startswith("classes"):
+            continue
+        dev_dir = os.path.join(full, "com", "android", "settings", "device")
+        if os.path.isdir(dev_dir):
+            for fn in os.listdir(dev_dir):
+                if fn.startswith("UrHeroBgView") and fn.endswith(".smali"):
+                    try:
+                        os.remove(os.path.join(dev_dir, fn))
+                    except OSError:
+                        pass
+        suffix = entry[len("classes"):]
+        order = 1 if suffix == "" else (int(suffix) if suffix.isdigit() else 0)
+        dex_dirs.append((order, entry, full))
+
+    if not dex_dirs:
+        print(f"\n[ERROR] Không tìm thấy thư mục classes* trong {smali_root}")
+        return
+    dex_dirs.sort()
+    _, target_dex_name, target_dex_root = dex_dirs[-1]
+    target_dev_dir = os.path.join(target_dex_root, "com", "android", "settings", "device")
+    os.makedirs(target_dev_dir, exist_ok=True)
+    smali_count = 0
+    for fn in sorted(os.listdir(src_smali_dir)):
+        if fn.startswith("UrHeroBgView") and fn.endswith(".smali"):
+            shutil.copy2(os.path.join(src_smali_dir, fn), os.path.join(target_dev_dir, fn))
+            smali_count += 1
+    print(f"\n[OK] Đã chép {smali_count} file UrHeroBgView*.smali -> {target_dex_name}")
+
+    # 4. Patch layout_my_device_bg.xml (A16 vs A15 aware, idempotent)
+    with open(layout_path, "r", encoding="utf-8", errors="ignore") as fh:
+        layout_txt = fh.read()
+    if "com.android.settings.device.UrHeroBgView" in layout_txt:
+        print("\n[SKIP] layout_my_device_bg.xml đã được patch trước đó")
+    elif "@id/bgEffectView" in layout_txt:
+        new_layout = (
+            "<?xml version='1.0' encoding='utf-8' ?>\n"
+            '<com.android.settings.device.UrHeroBgView android:id="@id/bgEffectView"\n'
+            '              android:layout_width="fill_parent"\n'
+            '              android:layout_height="fill_parent" xmlns:android="http://schemas.android.com/apk/res/android" />\n'
+        )
+        with open(layout_path, "w", encoding="utf-8") as fh:
+            fh.write(new_layout)
+        print("\n[OK] Đã patch layout_my_device_bg.xml (A16 bgEffectView)")
+    elif "@id/renderViewLayout" in layout_txt:
+        new_layout = (
+            "<?xml version='1.0' encoding='utf-8' ?>\n"
+            '<FrameLayout android:layout_width="fill_parent"\n'
+            '             android:layout_height="fill_parent" xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            '  <com.android.settings.device.UrHeroBgView android:id="@id/bgEffectView"\n'
+            '                android:layout_width="fill_parent"\n'
+            '                android:layout_height="fill_parent" />\n'
+            '  <com.android.settings.device.RenderViewLayout android:id="@id/renderViewLayout"\n'
+            '                        android:visibility="gone"\n'
+            '                        android:layout_width="0.0dp"\n'
+            '                        android:layout_height="0.0dp" />\n'
+            "</FrameLayout>\n"
+        )
+        with open(layout_path, "w", encoding="utf-8") as fh:
+            fh.write(new_layout)
+        print("\n[OK] Đã patch layout_my_device_bg.xml (A15 renderViewLayout compat)")
+    else:
+        print("\n[WARN] Không nhận diện được layout_my_device_bg.xml - bỏ qua sửa XML")
+
+    # 5. Stub startRuntimeShader in MiuiMyDeviceSettings.smali so old shader doesn't conflict
+    my_device_smali = _find_smali(smali_root, "MiuiMyDeviceSettings.smali")
+    if not my_device_smali or not os.path.isfile(my_device_smali):
+        print("\n[WARN] Không tìm thấy MiuiMyDeviceSettings.smali - bỏ qua stub startRuntimeShader")
+        return
+
+    with open(my_device_smali, "r", encoding="utf-8", errors="ignore") as fh:
+        smali_txt = fh.read()
+    m_method = _re.search(
+        r"(\.method\s+private\s+startRuntimeShader\((?:Z)?\)V\s*\r?\n)(.*?)(\.end method)",
+        smali_txt,
+        _re.DOTALL,
+    )
+    if m_method is None:
+        print("\n[WARN] Không tìm thấy startRuntimeShader trong MiuiMyDeviceSettings.smali")
+        return
+
+    body_norm = "\n".join(ln.strip() for ln in m_method.group(2).splitlines() if ln.strip())
+    if body_norm == ".locals 0\nreturn-void":
+        print("\n[SKIP] MiuiMyDeviceSettings.smali: startRuntimeShader đã được stub trước đó")
+        return
+
+    stub_body = "    .locals 0\n\n    return-void\n"
+    new_smali = smali_txt[:m_method.start(2)] + stub_body + smali_txt[m_method.end(2):]
+    with open(my_device_smali, "w", encoding="utf-8") as fh:
+        fh.write(new_smali)
+    print("\n[OK] Đã stub startRuntimeShader trong MiuiMyDeviceSettings.smali")
+
+
+def _resolve_settings_account_banner_bundle() -> str | None:
+    """Locate ``bin/settings_account_banner`` across known project root candidates."""
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], "bin", "settings_account_banner"))
+    _here = os.path.abspath(__file__)
+    base = os.path.dirname(_here)
+    for _ in range(3):
+        candidates.append(os.path.join(base, "bin", "settings_account_banner"))
+        base = os.path.dirname(base)
+    return next((p for p in candidates if os.path.isdir(p)), None)
+
+
+def _handle_my_account_banner(work_dir: str, settings) -> None:
+    """Install HyperUR Account banner (``KaoriAccountCard``) into Settings homepage.
+
+    Copies ``Evolve-Sans-Bold.otf`` to ``root/assets/fonts/``, stages
+    ``com/android/settings/vie/extra/*.smali`` into the highest ``smali/classes*``
+    dex directory, and patches ``viewType == 6`` (``mi_account_settings``) inside
+    ``MiuiSettings$HeaderAdapter.onCreateViewHolder``.
+    """
+    import re as _re
+
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    print("\n[INFO] Đang cài đặt banner Tài khoản Mi (HyperUR)...")
+
+    bundle_root = _resolve_settings_account_banner_bundle()
+    if bundle_root is None:
+        print("\n[ERROR] Không tìm thấy thư mục bin/settings_account_banner - hủy patch")
+        return
+
+    src_font = os.path.join(bundle_root, "assets", "fonts", "Evolve-Sans-Bold.otf")
+    src_smali_dir = os.path.join(bundle_root, "smali", "com", "android", "settings", "vie", "extra")
+    if not os.path.isfile(src_font) or not os.path.isfile(os.path.join(src_smali_dir, "KaoriAccountCard.smali")):
+        print("\n[ERROR] Thiếu Evolve-Sans-Bold.otf hoặc KaoriAccountCard.smali trong bin/settings_account_banner - hủy patch")
+        return
+
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    smali_root = os.path.join(settings_src_dir, "smali")
+    if not os.path.isdir(settings_src_dir) or not os.path.isdir(smali_root):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+
+    # 1. Copy Evolve-Sans-Bold.otf -> root/assets/fonts/
+    dst_font_dir = os.path.join(settings_src_dir, "root", "assets", "fonts")
+    os.makedirs(dst_font_dir, exist_ok=True)
+    shutil.copy2(src_font, os.path.join(dst_font_dir, "Evolve-Sans-Bold.otf"))
+    print(f"\n[OK] Đã copy Evolve-Sans-Bold.otf -> {dst_font_dir}")
+
+    # 2. Remove stale vie/extra smali across all dex dirs, then copy into highest classes*
+    bundle_smali_files = sorted(fn for fn in os.listdir(src_smali_dir) if fn.endswith(".smali"))
+    dex_dirs = []
+    for entry in os.listdir(smali_root):
+        full = os.path.join(smali_root, entry)
+        if not os.path.isdir(full) or not entry.startswith("classes"):
+            continue
+        vie_extra_dir = os.path.join(full, "com", "android", "settings", "vie", "extra")
+        if os.path.isdir(vie_extra_dir):
+            for fn in bundle_smali_files:
+                stale = os.path.join(vie_extra_dir, fn)
+                if os.path.isfile(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+        suffix = entry[len("classes"):]
+        order = 1 if suffix == "" else (int(suffix) if suffix.isdigit() else 0)
+        dex_dirs.append((order, entry, full))
+
+    if not dex_dirs:
+        print(f"\n[ERROR] Không tìm thấy thư mục classes* trong {smali_root}")
+        return
+    dex_dirs.sort()
+    _, target_dex_name, target_dex_root = dex_dirs[-1]
+    target_vie_dir = os.path.join(target_dex_root, "com", "android", "settings", "vie", "extra")
+    os.makedirs(target_vie_dir, exist_ok=True)
+    for fn in bundle_smali_files:
+        shutil.copy2(os.path.join(src_smali_dir, fn), os.path.join(target_vie_dir, fn))
+    print(f"\n[OK] Đã chép {len(bundle_smali_files)} file smali -> {target_dex_name}")
+
+    # 3. Patch MiuiSettings$HeaderAdapter.onCreateViewHolder (viewType == 6)
+    header_adapter_path = _find_smali(smali_root, "MiuiSettings$HeaderAdapter.smali")
+    if not header_adapter_path or not os.path.isfile(header_adapter_path):
+        print("\n[ERROR] Không tìm thấy MiuiSettings$HeaderAdapter.smali trong Settings_apk_src")
+        return
+
+    with open(header_adapter_path, "r", encoding="utf-8", errors="ignore") as fh:
+        smali_txt = fh.read()
+
+    method_re = _re.compile(
+        r"(\.method\s+public\s+onCreateViewHolder\(Landroid/view/ViewGroup;I\)Lcom/android/settings/MiuiSettings\$HeaderViewHolder;[^\n]*\r?\n)(.*?)(\.end method)",
+        _re.DOTALL,
+    )
+    m_method = method_re.search(smali_txt)
+    if m_method is None:
+        print("\n[WARN] Không tìm thấy method onCreateViewHolder trong MiuiSettings$HeaderAdapter.smali")
+        return
+
+    method_body = m_method.group(2)
+    if "Lcom/android/settings/vie/extra/KaoriAccountCard;->createView" in method_body:
+        print("\n[SKIP] MiuiSettings$HeaderAdapter.smali đã được patch my_account_banner trước đó")
+        return
+
+    m_cond = _re.search(
+        r"const/4\s+(v\d+),\s+0x6\s*\r?\n(?:\s*\.line\s+\d+\s*\r?\n|\s*)*if-eq\s+p2,\s+\1,\s+(:[A-Za-z0-9_]+)",
+        method_body,
+    )
+    if m_cond is None:
+        print("\n[WARN] Không tìm thấy nhánh viewType == 6 trong onCreateViewHolder")
+        return
+
+    branch_label = m_cond.group(2)
+    m_label = _re.search(
+        rf"^[ \t]*{_re.escape(branch_label)}[ \t]*\r?\n",
+        method_body[m_cond.end():],
+        _re.MULTILINE,
+    )
+    if m_label is None:
+        print(f"\n[WARN] Không tìm thấy nhãn {branch_label} trong onCreateViewHolder")
+        return
+
+    branch_abs_start = m_cond.end() + m_label.start()
+    branch_tail = method_body[branch_abs_start:]
+    m_end = _re.search(
+        r"invoke-direct\s+\{[^}]*,\s*(v\d+)\},\s*Lcom/android/settings/MiuiSettings\$HeaderAdapter;->setExtraParams\(Landroid/view/ViewGroup;ILandroid/view/View;\)V\s*\r?\n\s*goto\s+(:[A-Za-z0-9_]+)",
+        branch_tail,
+    )
+    if m_end is None:
+        print(f"\n[WARN] Không tìm thấy setExtraParams + goto kết thúc nhánh {branch_label}")
+        return
+
+    view_reg = m_end.group(1)
+    end_label = m_end.group(2)
+    branch_abs_end = branch_abs_start + m_end.end()
+
+    replacement = (
+        f"    {branch_label}\n"
+        "    invoke-static {p1}, Lcom/android/settings/vie/extra/KaoriAccountCard;->createView(Landroid/view/ViewGroup;)Landroid/view/View;\n\n"
+        f"    move-result-object {view_reg}\n\n"
+        f"    goto {end_label}"
+    )
+    new_body = method_body[:branch_abs_start] + replacement + method_body[branch_abs_end:]
+    new_smali = smali_txt[:m_method.start(2)] + new_body + smali_txt[m_method.end(2):]
+    with open(header_adapter_path, "w", encoding="utf-8") as fh:
+        fh.write(new_smali)
+    print(f"\n[OK] Đã patch MiuiSettings$HeaderAdapter.smali ({branch_label} -> KaoriAccountCard)")
+
+
+def _handle_screen_never_timeout(work_dir: str, settings) -> None:
+    """Patch KeyguardTimeoutListPreference.smali to switch from OLED to LCD mode.
+    
+    This handler finds "KeyguardTimeoutListPreference.smali" in Settings_apk_src,
+    locates the line 'const-string/jumbo p2, "oled"' and changes it to
+    'const-string/jumbo p2, "lcd"' to use KeyguardTimeoutListPreference
+    suitable for LCD screens (screen never timeout).
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    import glob
+    
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    
+    print("\n[INFO] Đang sửa KeyguardTimeoutListPreference.smali (oled -> lcd)...")
+    
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    if not os.path.isdir(settings_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+    
+    # Find KeyguardTimeoutListPreference.smali
+    pattern = os.path.join(settings_src_dir, "**", "KeyguardTimeoutListPreference.smali")
+    smali_files = sorted(glob.glob(pattern, recursive=True))
+    
+    if not smali_files:
+        print(f"\n[ERROR] Không tìm thấy file KeyguardTimeoutListPreference.smali trong {settings_src_dir}")
+        return
+    
+    old_string = 'const-string/jumbo p2, "oled"'
+    new_string = 'const-string/jumbo p2, "lcd"'
+    
+    total_replaced = 0
+    for smali_file in smali_files:
+        try:
+            with open(smali_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+        except Exception as exc:
+            print(f"\n[ERROR] Lỗi khi đọc {smali_file}: {exc}")
+            continue
+        
+        if old_string not in content:
+            print(f"\n[WARN] Không tìm thấy '{old_string}' trong {smali_file}, bỏ qua")
+            continue
+        
+        try:
+            new_content = content.replace(old_string, new_string)
+            with open(smali_file, 'w', encoding='utf-8', errors='ignore') as f:
+                f.write(new_content)
+            replaced_count = content.count(old_string)
+            total_replaced += replaced_count
+            print(f"\n[OK] Đã sửa {replaced_count} dòng trong {os.path.basename(smali_file)}")
+        except Exception as exc:
+            print(f"\n[ERROR] Lỗi khi ghi {smali_file}: {exc}")
+    
+    print(f"\n[INFO] Tổng số dòng đã sửa: {total_replaced}")
+
+
+def _handle_google_show_up(work_dir: str, settings) -> None:
+    """Force miui.os.Build.IS_GLOBAL_BUILD to always = true (0x1) in Settings.apk.
+    
+    This handler patches the smali file Settings_apk_src/smali/classes3/com/android/settings/MiuiSettings.smali:
+    right after the line 'sget-boolean v0, Lmiui/os/Build;->IS_GLOBAL_BUILD:Z'
+    inserts the line 'const/4 v0, 0x1' to force Google ShowUp/AppStore to appear.
+    
+    Idempotent: if the line 'const/4 v0, 0x1' already appears right after target, skip.
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    import glob
+    
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    
+    print("\n[INFO] Đang ép IS_GLOBAL_BUILD = true trong MiuiSettings.smali...")
+    
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    if not os.path.isdir(settings_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+    
+    # Try standard path first
+    smali_path = os.path.join(settings_src_dir, "smali", "classes3", "com", "android", "settings", "MiuiSettings.smali")
+    
+    # If not found, search recursively
+    if not os.path.isfile(smali_path):
+        pattern = os.path.join(settings_src_dir, "**", "MiuiSettings.smali")
+        candidates = sorted(glob.glob(pattern, recursive=True))
+        if not candidates:
+            print(f"\n[WARN] Không tìm thấy MiuiSettings.smali trong {settings_src_dir} - bỏ qua")
+            return
+        smali_path = candidates[0]
+    
+    target_line = "sget-boolean v0, Lmiui/os/Build;->IS_GLOBAL_BUILD:Z"
+    insert_line = "const/4 v0, 0x1"
+    guard_text = f"{target_line}\n    {insert_line}"
+    
+    try:
+        with open(smali_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {smali_path}: {exc}")
+        return
+    
+    # Check if already patched
+    if guard_text in content:
+        print(f"\n[OK] Đã có '{insert_line}' sau '{target_line}' trong {os.path.basename(smali_path)} - giữ nguyên")
+        return
+    
+    # Insert the line
+    try:
+        lines = content.splitlines(keepends=True)
+        
+        # Find target line
+        target_idx = -1
+        for idx, line in enumerate(lines):
+            if target_line in line:
+                target_idx = idx
+                break
+        
+        if target_idx == -1:
+            print(f"\n[ERROR] Không tìm thấy dòng target trong {os.path.basename(smali_path)}: {target_line}")
+            return
+        
+        # Get indentation from target line
+        indent = ""
+        for ch in lines[target_idx]:
+            if ch in (" ", "\t"):
+                indent += ch
+            else:
+                break
+        
+        # Prepare insert line with proper indentation and newline
+        insert_with_indent = indent + insert_line
+        if not insert_with_indent.endswith("\n"):
+            insert_with_indent += "\n"
+        
+        # Insert after target line
+        insert_pos = target_idx + 1
+        lines.insert(insert_pos, insert_with_indent)
+        
+        # Write back
+        with open(smali_path, 'w', encoding='utf-8', errors='ignore') as f:
+            f.writelines(lines)
+        
+        print(f"\n[OK] Đã chèn '{insert_line}' sau '{target_line}' trong {os.path.basename(smali_path)}")
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch {os.path.basename(smali_path)}: {exc}")
+
+def _handle_device_spes_info(work_dir: str, settings) -> None:
+    """Patch DeviceParamsInitHelper.smali: force langType = zhCN in 3 methods.
+    
+    This handler performs multiple patches:
+    1. DeviceParamsInitHelper.smali: Force zhCN locale in initCameraParams, initDeviceParams, initSoundParams
+    2. ParseMiShopDataUtils.smali: Translate Chinese device specs to Vietnamese in getItemTitle
+    3. DeviceBasicInfoPresenter.smali: Change CPU info source to ro.soc.model in initData
+    
+    Args:
+        work_dir: Working directory containing the project
+        settings: Settings object (unused but required by handler signature)
+    """
+    import re
+    import glob
+    
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    
+    print("\n[INFO] Đang patch device_spes_info...")
+    
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    if not os.path.isdir(settings_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+    
+    # PART 1: DeviceParamsInitHelper.smali
+    pattern = os.path.join(settings_src_dir, "**", "DeviceParamsInitHelper.smali")
+    candidates = sorted(glob.glob(pattern, recursive=True))
+    
+    if not candidates:
+        print("\n[WARN] Không tìm thấy DeviceParamsInitHelper.smali trong Settings_apk_src")
+    else:
+        target_file = candidates[0]
+        try:
+            with open(target_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+            lines = content.splitlines(keepends=True)
+            
+            # Config for 3 methods: (method_pattern, register_to_use_after_removal)
+            method_specs = [
+                (r"\.method\s+public\s+initCameraParams\(Z\)V", "p1"),
+                (r"\.method\s+public\s+initDeviceParams\(Z\)V", "v1"),
+                (r"\.method\s+public\s+initSoundParams\(\)V", "v1"),
+            ]
+            
+            invoke_static_re = re.compile(
+                r"invoke-static\s*\{\s*\}\s*,\s*Ljava/util/Locale;->getDefault\(\)Ljava/util/Locale;"
+            )
+            lang_type_re = re.compile(r'const-string\s+\S+,\s*"langType"')
+            
+            any_patched = False
+            for method_pattern, reg in method_specs:
+                method_re = re.compile(method_pattern)
+                
+                # Find method
+                method_start = -1
+                method_end = -1
+                for idx, line in enumerate(lines):
+                    if method_start == -1:
+                        if method_re.search(line):
+                            method_start = idx
+                        continue
+                    if ".end method" in line:
+                        method_end = idx
+                        break
+                
+                if method_start == -1 or method_end == -1:
+                    print(f"\n[WARN] Không tìm thấy method {method_pattern} trong {os.path.basename(target_file)}")
+                    continue
+                
+                # Find invoke-static getDefault line in method
+                start_idx = -1
+                for idx in range(method_start + 1, method_end + 1):
+                    if invoke_static_re.search(lines[idx]):
+                        start_idx = idx
+                        break
+                
+                if start_idx == -1:
+                    print(f"\n[WARN] Không tìm thấy invoke-static getDefault trong method {method_pattern}")
+                    continue
+                
+                # Find const-string ... langType from start_idx onwards in method
+                end_idx = -1
+                for idx in range(start_idx, method_end + 1):
+                    if lang_type_re.search(lines[idx]):
+                        end_idx = idx
+                        break
+                
+                if end_idx == -1:
+                    print(f'\n[WARN] Không tìm thấy const-string "langType" trong method {method_pattern}')
+                    continue
+                
+                # Replace entire [start_idx .. end_idx] with 2 new lines
+                replacement = [
+                    f'    const-string {reg}, "zhCN"\n',
+                    "\n",
+                    '    const-string v2, "langType"\n',
+                ]
+                lines[start_idx:end_idx + 1] = replacement
+                any_patched = True
+                method_name = method_pattern.split('(')[0].split()[-1]
+                print(f"\n[OK] Đã patch method {method_name} -> zhCN")
+            
+            if any_patched:
+                with open(target_file, 'w', encoding='utf-8', errors='ignore') as f:
+                    f.writelines(lines)
+                print(f"\n[OK] Đã ghi {os.path.basename(target_file)}: device_spes_info")
+        
+        except Exception as exc:
+            print(f"\n[ERROR] Lỗi khi patch device_spes_info: {exc}")
+    
+    # PART 2: ParseMiShopDataUtils.smali - getItemTitle
+    _patch_parse_mi_shop_data_utils(settings_src_dir)
+    
+    # PART 3: DeviceBasicInfoPresenter.smali - initData
+    _patch_device_basic_info_presenter(settings_src_dir)
+
+
+def _patch_parse_mi_shop_data_utils(settings_src_dir: str) -> None:
+    """Patch ParseMiShopDataUtils.smali getItemTitle method to translate Chinese to Vietnamese."""
+    import re
+    import glob
+    
+    pattern = os.path.join(settings_src_dir, "**", "ParseMiShopDataUtils.smali")
+    mi_shop_candidates = sorted(glob.glob(pattern, recursive=True))
+    
+    if not mi_shop_candidates:
+        return
+    
+    mi_shop_file = mi_shop_candidates[0]
+    try:
+        with open(mi_shop_file, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        mi_lines = content.splitlines(keepends=True)
+        
+        get_item_re = re.compile(
+            r"\.method\s+public\s+static\s+getItemTitle\(Lorg/json/JSONObject;\)Ljava/lang/String;"
+        )
+        start_m = -1
+        end_m = -1
+        for idx, line in enumerate(mi_lines):
+            if start_m == -1:
+                if get_item_re.search(line):
+                    start_m = idx
+                continue
+            if ".end method" in line:
+                end_m = idx
+                break
+        
+        if start_m == -1 or end_m == -1:
+            print(f"\n[WARN] Không tìm thấy method getItemTitle trong {os.path.basename(mi_shop_file)}")
+            return
+        
+        method_str = "".join(mi_lines[start_m:end_m + 1])
+        if "device_spes_patched_v2" in method_str:
+            print(f"\n[OK] Bỏ qua {os.path.basename(mi_shop_file)}: đã patch getItemTitle trước đó")
+            return
+        
+        # Step 1: Change .locals 1 -> .locals 2
+        for idx in range(start_m + 1, end_m + 1):
+            if re.match(r"\s*\.locals\s+1\b", mi_lines[idx]):
+                indent = mi_lines[idx][:len(mi_lines[idx]) - len(mi_lines[idx].lstrip())]
+                mi_lines[idx] = f"{indent}.locals 2\n"
+                break
+        
+        # Step 2: After "move-result-object p0" insert Chinese switch block
+        move_result_idx = -1
+        move_re = re.compile(r"move-result-object\s+p0\b")
+        for idx in range(start_m + 1, end_m + 1):
+            if move_re.search(mi_lines[idx]):
+                move_result_idx = idx
+                break
+        
+        if move_result_idx == -1:
+            print(f"\n[WARN] Không tìm thấy move-result-object p0 trong getItemTitle")
+            return
+        
+        cn_block = [
+            '    const-string v0, "\u5904\u7406\u5668"\n',
+            "\n",
+            '    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n',
+            "\n",
+            "    move-result v1\n",
+            "\n",
+            "    if-eqz v1, :cond_0\n",
+            "\n",
+            '    const-string v0, "B\u1ed9 vi x\u1eed l\u00fd"\n',
+            "\n",
+            "    return-object v0\n",
+            "\n",
+            "    :cond_0\n",
+            '    const-string v0, "\u8fd0\u884c\u5185\u5b58"\n',
+            "\n",
+            '    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n',
+            "\n",
+            "    move-result v1\n",
+            "\n",
+            "    if-eqz v1, :cond_1\n",
+            "\n",
+            '    const-string v0, "RAM"\n',
+            "\n",
+            "    return-object v0\n",
+            "\n",
+            "    :cond_1\n",
+            '    const-string v0, "\u7535\u6c60\u5bb9\u91cf"\n',
+            "\n",
+            '    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n',
+            "\n",
+            "    move-result v1\n",
+            "\n",
+            "    if-eqz v1, :cond_2\n",
+            "\n",
+            '    const-string v0, "Dung l\u01b0\u1ee3ng pin"\n',
+            "\n",
+            "    return-object v0\n",
+            "\n",
+            "    :cond_2\n",
+            '    const-string v0, "\u5206\u8fa8\u7387"\n',
+            "\n",
+            '    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n',
+            "\n",
+            "    move-result v1\n",
+            "\n",
+            "    if-eqz v1, :cond_3\n",
+            "\n",
+            '    const-string v0, "\u0110\u1ed9 ph\u00e2n gi\u1ea3i"\n',
+            "\n",
+            "    return-object v0\n",
+            "\n",
+            "    :cond_3\n",
+            '    const-string v0, "\u5c4f\u5e55\u5c3a\u5bf8"\n',
+            "\n",
+            '    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n',
+            "\n",
+            "    move-result v1\n",
+            "\n",
+            "    if-eqz v1, :cond_4\n",
+            "\n",
+            '    const-string v0, "K\u00edch th\u01b0\u1edbc m\u00e0n h\u00ecnh"\n',
+            "\n",
+            "    return-object v0\n",
+            "\n",
+            "    :cond_4\n",
+        ]
+        
+        # Insert block and marker
+        mi_lines[move_result_idx + 1:move_result_idx + 1] = cn_block
+        mi_lines.insert(start_m + 1, "    # device_spes_patched_v2\n")
+        
+        with open(mi_shop_file, 'w', encoding='utf-8', errors='ignore') as f:
+            f.writelines(mi_lines)
+        
+        print(f"\n[OK] Đã patch {os.path.basename(mi_shop_file)}: getItemTitle (zh-CN locale)")
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch ParseMiShopDataUtils.smali: {exc}")
+
+
+def _patch_device_basic_info_presenter(settings_src_dir: str) -> None:
+    """Patch DeviceBasicInfoPresenter.smali initData method to use ro.soc.model for CPU."""
+    import re
+    import glob
+    
+    pattern = os.path.join(settings_src_dir, "**", "DeviceBasicInfoPresenter.smali")
+    presenter_candidates = sorted(glob.glob(pattern, recursive=True))
+    
+    if not presenter_candidates:
+        print("\n[WARN] Không tìm thấy DeviceBasicInfoPresenter.smali trong Settings_apk_src - bỏ qua")
+        return
+    
+    presenter_file = presenter_candidates[0]
+    try:
+        with open(presenter_file, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        pr_lines = content.splitlines(keepends=True)
+        
+        init_data_re = re.compile(
+            r"\.method\s+private\s+initData\(Ljava/lang/String;Landroid/view/View\$OnClickListener;\)V"
+        )
+        ps = -1
+        pe = -1
+        for idx, line in enumerate(pr_lines):
+            if ps == -1:
+                if init_data_re.search(line):
+                    ps = idx
+                continue
+            if ".end method" in line:
+                pe = idx
+                break
+        
+        if ps == -1 or pe == -1:
+            print(f"\n[WARN] Không tìm thấy initData trong {os.path.basename(presenter_file)}")
+            return
+        
+        method_str = "".join(pr_lines[ps:pe + 1])
+        if "device_spes_cpu_patched" in method_str:
+            print(f"\n[OK] Bỏ qua {os.path.basename(presenter_file)}: đã patch initData trước đó")
+            return
+        
+        # Step 1: Change .locals 8 -> .locals 10
+        for idx in range(ps + 1, pe + 1):
+            if re.match(r"\s*\.locals\s+8\b", pr_lines[idx]):
+                indent = pr_lines[idx][:len(pr_lines[idx]) - len(pr_lines[idx].lstrip())]
+                pr_lines[idx] = f"{indent}.locals 10\n"
+                break
+        
+        # Step 2: Find const-string v1, "cpu_item" and DeviceCardInfo setKey
+        start3_idx = -1
+        for idx in range(ps + 1, pe + 1):
+            if re.search(r'const-string\s+v1,\s*"cpu_item"', pr_lines[idx]):
+                start3_idx = idx
+                break
+        
+        if start3_idx == -1:
+            print(f"\n[WARN] Không tìm thấy dòng cpu_item trong {os.path.basename(presenter_file)}")
+            return
+        
+        end3_idx = -1
+        for idx in range(start3_idx + 1, pe + 1):
+            if re.search(
+                r"Lcom/android/settings/device/DeviceCardInfo;->"
+                r"setKey\(Ljava/lang/String;\)V",
+                pr_lines[idx],
+            ):
+                end3_idx = idx
+                break
+        
+        if end3_idx == -1:
+            print(f"\n[WARN] Không tìm thấy DeviceCardInfo setKey trong {os.path.basename(presenter_file)}")
+            return
+        
+        new_block = [
+            "    move-object v7, v1\n",
+            "\n",
+            '    const-string v1, "ro.soc.model"\n',
+            "\n",
+            '    const-string v8, ""\n',
+            "\n",
+            "    invoke-static {v1, v8}, Landroid/os/SystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;\n",
+            "\n",
+            "    move-result-object v1\n",
+            "\n",
+            "    invoke-static {v1}, Lcom/android/settings/device/ParseMiShopDataUtils;->setCpuInfo(Ljava/lang/String;)V\n",
+            "\n",
+            "    invoke-virtual {v6, v1}, Lcom/android/settings/device/DeviceCardInfo;->setValue(Ljava/lang/String;)V\n",
+            "\n",
+            "    .line 297\n",
+            "\n",
+            '    const-string/jumbo v8, "cpu_item"\n',
+            "\n",
+            "    invoke-virtual {v6, v8}, Lcom/android/settings/device/DeviceCardInfo;->setKey(Ljava/lang/String;)V\n",
+        ]
+        
+        pr_lines[start3_idx:end3_idx + 1] = new_block
+        pr_lines.insert(ps + 1, "    # device_spes_cpu_patched\n")
+        
+        with open(presenter_file, 'w', encoding='utf-8', errors='ignore') as f:
+            f.writelines(pr_lines)
+        
+        print(f"\n[OK] Đã patch {os.path.basename(presenter_file)}: initData (cpu -> ro.soc.model)")
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch DeviceBasicInfoPresenter.smali: {exc}")
+    
+    # PART 2: Patch getLineNum() method
+    _patch_device_basic_info_presenter_getlinenum(presenter_file)
+
+
+def _patch_device_basic_info_presenter_getlinenum(presenter_file: str) -> None:
+    """Patch DeviceBasicInfoPresenter.smali getLineNum() method to return 1.
+    
+    This changes the first move-result p0 instruction in getLineNum() method
+    to const/4 p0, 0x1 to force the method to return 1 instead of the actual
+    line count.
+    
+    Args:
+        presenter_file: Path to DeviceBasicInfoPresenter.smali file
+    """
+    import re
+    
+    try:
+        with open(presenter_file, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        lines = content.splitlines(keepends=True)
+        
+        # Find method: .method private getLineNum()I
+        getlinenum_re = re.compile(r"\.method\s+private\s+getLineNum\(\)I")
+        method_start = -1
+        method_end = -1
+        
+        for idx, line in enumerate(lines):
+            if method_start == -1:
+                if getlinenum_re.search(line):
+                    method_start = idx
+                continue
+            if ".end method" in line:
+                method_end = idx
+                break
+        
+        if method_start == -1 or method_end == -1:
+            print(f"\n[WARN] Không tìm thấy method getLineNum()I trong {os.path.basename(presenter_file)}")
+            return
+        
+        # Check if already patched
+        method_str = "".join(lines[method_start:method_end + 1])
+        if "getlinenum_patched" in method_str:
+            print(f"\n[OK] Bỏ qua {os.path.basename(presenter_file)}: đã patch getLineNum() trước đó")
+            return
+        
+        # Find first "move-result p0" in the method
+        move_result_idx = -1
+        move_result_re = re.compile(r"move-result\s+p0\b")
+        
+        for idx in range(method_start + 1, method_end):
+            if move_result_re.search(lines[idx]):
+                move_result_idx = idx
+                break
+        
+        if move_result_idx == -1:
+            print(f"\n[WARN] Không tìm thấy 'move-result p0' trong method getLineNum()")
+            return
+        
+        # Replace "move-result p0" with "const/4 p0, 0x1"
+        indent = lines[move_result_idx][:len(lines[move_result_idx]) - len(lines[move_result_idx].lstrip())]
+        lines[move_result_idx] = f"{indent}const/4 p0, 0x1\n"
+        
+        # Add marker comment at the beginning of method
+        lines.insert(method_start + 1, "    # getlinenum_patched\n")
+        
+        # Write back to file
+        with open(presenter_file, 'w', encoding='utf-8', errors='ignore') as f:
+            f.writelines(lines)
+        
+        print(f"\n[OK] Đã patch {os.path.basename(presenter_file)}: getLineNum() -> return 1")
+    
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi patch getLineNum() trong DeviceBasicInfoPresenter.smali: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Headless Orchestrator (Stage 4.6)
+# ---------------------------------------------------------------------------
+
+SYSTEMUI_MOD_KEYS: tuple[str, ...] = (
+    "fix_earlier_notification",
+    "clock_color_style",
+    "clock_seconds",
+    "fix_notification_systemui",
+    "max_fps",
+)
+
+SETTINGS_MOD_KEYS: tuple[str, ...] = (
+    "replace_logo_hyperur",
+    "screen_never_timeout",
+    "google_show_up",
+    "device_spes_info",
+    "my_device_hero_bg",
+    "my_account_banner",
+)
+
+POWERKEEPER_MOD_KEYS: tuple[str, ...] = (
+    "max_fps",
+    "thermal_manager",
+    "fix_notification_powerkeeper",
+)
+
+PROVISION_MOD_KEYS: tuple[str, ...] = (
+    "google_services_default",
+)
+
+ALL_APK_MOD_KEYS: tuple[str, ...] = (
+    "fix_earlier_notification",
+    "clock_color_style",
+    "clock_seconds",
+    "fix_notification_systemui",
+    "max_fps",
+    "replace_logo_hyperur",
+    "screen_never_timeout",
+    "google_show_up",
+    "device_spes_info",
+    "my_device_hero_bg",
+    "my_account_banner",
+    "thermal_manager",
+    "fix_notification_powerkeeper",
+    "google_services_default",
+)
+
+_SYSTEMUI_HANDLERS: dict[str, str] = {
+    "fix_earlier_notification": "_handle_fix_earlier_notification",
+    "clock_color_style": "_handle_clock_color_style",
+    "clock_seconds": "_handle_clock_seconds",
+    "fix_notification_systemui": "_handle_fix_notification_systemui",
+    "max_fps": "_handle_max_fps_systemui",
+}
+
+_SETTINGS_HANDLERS: dict[str, str] = {
+    "replace_logo_hyperur": "_handle_replace_logo_hyperur",
+    "screen_never_timeout": "_handle_screen_never_timeout",
+    "google_show_up": "_handle_google_show_up",
+    "device_spes_info": "_handle_device_spes_info",
+    "my_device_hero_bg": "_handle_my_device_hero_bg",
+    "my_account_banner": "_handle_my_account_banner",
+}
+
+_POWERKEEPER_HANDLERS: dict[str, str] = {
+    "max_fps": "_handle_max_fps",
+    "thermal_manager": "_handle_thermal_manager",
+    "fix_notification_powerkeeper": "_handle_fix_notification_powerkeeper",
+}
+
+_PROVISION_HANDLERS: dict[str, str] = {
+    "google_services_default": "_handle_google_services_default",
+}
+
+
+class _ApkSettingsStub:
+    def __init__(self, enabled_keys: set[str]) -> None:
+        for key in ALL_APK_MOD_KEYS:
+            setattr(self, key, "1" if key in enabled_keys else "0")
+
+
+def cleanup_apk_staging(source_dir: str | Path) -> None:
+    """Remove temporary APKEditor/redivision jars, staging APKs, and *_apk_src dirs."""
+    src = Path(source_dir)
+    for fname in (
+        "APKEditor.jar",
+        "redivision.jar",
+        "MiuiSystemUI_redivision.apk",
+        "MiuiSystemUI.apk",
+        "Settings.apk",
+        "PowerKeeper.apk",
+        "Provision.apk",
+    ):
+        p = src / fname
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    for dname in (
+        "MiuiSystemUI_apk_src",
+        "Settings_apk_src",
+        "PowerKeeper_apk_src",
+        "Provision_apk_src",
+    ):
+        d = src / dname
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def _ensure_ur_device_prop(source_dir: str | Path) -> None:
+    """Ensure ``ro.product.ur_device=ur_global`` exists in system build.prop."""
+    src = Path(source_dir)
+    for cand in (src / "system" / "system" / "build.prop", src / "system" / "build.prop"):
+        if cand.is_file():
+            text = cand.read_text(encoding="utf-8", errors="ignore")
+            if "ro.product.ur_device=" not in text:
+                if text and not text.endswith("\n"):
+                    text += "\n"
+                text += "ro.product.ur_device=ur_global\n"
+                cand.write_text(text, encoding="utf-8", newline="\n")
+                print(f"[apk_mods] Added ro.product.ur_device=ur_global to {cand}", flush=True)
+            return
+
+
+def run_apk_mods(source_dir: str | Path, group_config: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Run UR-SOURCE APK mod chains (SystemUI, Settings, PowerKeeper, Provision).
+
+    ``source_dir`` must be ``<project_dir>/Source`` containing unpacked partition
+    trees (``system/``, ``system_ext/``, ...). Raises ``RuntimeError`` on any
+    decompile, recompile, or restore failure so broken APKs are never shipped.
+    """
+    src_str = str(Path(source_dir).resolve())
+    if not os.path.isdir(src_str):
+        raise FileNotFoundError(f"Source directory not found: {src_str}")
+
+    all_enabled: set[str] = set()
+    for keys in group_config.values():
+        all_enabled.update(keys)
+
+    if not all_enabled:
+        print("[SKIP] No APK mods enabled.", flush=True)
+        return {}
+
+    print("\n[STAGE 4.6] Applying UR-SOURCE APK mods (SystemUI, Settings, PowerKeeper, Provision)...", flush=True)
+    settings_stub = _ApkSettingsStub(all_enabled)
+    applied: dict[str, list[str]] = {}
+
+    try:
+        # 1. MiuiSystemUI
+        sysui_keys = [k for k in SYSTEMUI_MOD_KEYS if k in set(group_config.get("systemui", []))]
+        if sysui_keys:
+            print(f"\n=== APK Mod: MiuiSystemUI ({', '.join(sysui_keys)}) ===", flush=True)
+            export_and_decompile_miui_systemui(src_str)
+            if not os.path.isdir(os.path.join(src_str, "MiuiSystemUI_apk_src")):
+                raise RuntimeError("Failed to export/decompile MiuiSystemUI.apk")
+            fix_recompile(src_str)
+            ran: list[str] = []
+            for key in sysui_keys:
+                fn = globals().get(_SYSTEMUI_HANDLERS[key])
+                if fn is not None:
+                    print(f"--- MiuiSystemUI handler: {key} ---", flush=True)
+                    fn(src_str, settings_stub)
+                    ran.append(key)
+            if not recompile_miui_systemui(src_str):
+                raise RuntimeError("Failed to recompile MiuiSystemUI.apk")
+            if not restore_recompiled_miui_systemui_to_project(src_str, src_str):
+                raise RuntimeError("Failed to restore recompiled MiuiSystemUI.apk")
+            applied["systemui"] = ran
+            cleanup_apk_staging(src_str)
+
+        # 2. Settings
+        settings_keys = [k for k in SETTINGS_MOD_KEYS if k in set(group_config.get("settings", []))]
+        if settings_keys:
+            print(f"\n=== APK Mod: Settings ({', '.join(settings_keys)}) ===", flush=True)
+            export_and_decompile_setting(src_str)
+            if not os.path.isdir(os.path.join(src_str, "Settings_apk_src")):
+                raise RuntimeError("Failed to export/decompile Settings.apk")
+            ran = []
+            for key in settings_keys:
+                fn = globals().get(_SETTINGS_HANDLERS[key])
+                if fn is not None:
+                    print(f"--- Settings handler: {key} ---", flush=True)
+                    fn(src_str, settings_stub)
+                    ran.append(key)
+            if not recompile_setting_apk(src_str):
+                raise RuntimeError("Failed to recompile Settings.apk")
+            if not restore_recompiled_settings_to_project(src_str, src_str):
+                raise RuntimeError("Failed to restore recompiled Settings.apk")
+            applied["settings"] = ran
+            cleanup_apk_staging(src_str)
+
+        # 3. PowerKeeper
+        pk_keys = [k for k in POWERKEEPER_MOD_KEYS if k in set(group_config.get("powerkeeper", []))]
+        if pk_keys:
+            print(f"\n=== APK Mod: PowerKeeper ({', '.join(pk_keys)}) ===", flush=True)
+            if not export_and_decompile_powerkeeper(src_str):
+                raise RuntimeError("Failed to export/decompile PowerKeeper.apk")
+            ran = []
+            for key in pk_keys:
+                fn = globals().get(_POWERKEEPER_HANDLERS[key])
+                if fn is not None:
+                    print(f"--- PowerKeeper handler: {key} ---", flush=True)
+                    fn(src_str, settings_stub)
+                    ran.append(key)
+            if "fix_notification_powerkeeper" in ran:
+                _ensure_ur_device_prop(src_str)
+            if not recompile_powerkeeper_apk(src_str):
+                raise RuntimeError("Failed to recompile PowerKeeper.apk")
+            if not restore_recompiled_powerkeeper_to_project(src_str, src_str):
+                raise RuntimeError("Failed to restore recompiled PowerKeeper.apk")
+            applied["powerkeeper"] = ran
+            cleanup_apk_staging(src_str)
+
+        # 4. Provision
+        prov_keys = [k for k in PROVISION_MOD_KEYS if k in set(group_config.get("provision", []))]
+        if prov_keys:
+            print(f"\n=== APK Mod: Provision ({', '.join(prov_keys)}) ===", flush=True)
+            if not export_and_decompile_provision(src_str):
+                raise RuntimeError("Failed to export/decompile Provision.apk")
+            ran = []
+            for key in prov_keys:
+                fn = globals().get(_PROVISION_HANDLERS[key])
+                if fn is not None:
+                    print(f"--- Provision handler: {key} ---", flush=True)
+                    fn(src_str, settings_stub)
+                    ran.append(key)
+            if not recompile_provision_apk(src_str):
+                raise RuntimeError("Failed to recompile Provision.apk")
+            if not restore_recompiled_provision_to_project(src_str, src_str):
+                raise RuntimeError("Failed to restore recompiled Provision.apk")
+            applied["provision"] = ran
+            cleanup_apk_staging(src_str)
+    finally:
+        cleanup_apk_staging(src_str)
+
+    print("\n=== APK Mod Summary ===", flush=True)
+    for app, keys in applied.items():
+        print(f"  {app} ({len(keys)}): {', '.join(keys)}", flush=True)
+    print("=======================\n", flush=True)
+    return applied
+
+
+

@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.core import contextpatch, ext4, framework_mods, fspatch, imgextractor, lpunpack, utils, vbmeta_pack
+from src.core import apk_mods, contextpatch, ext4, framework_mods, fspatch, imgextractor, lpunpack, utils, vbmeta_pack
 from src.core.getsuper import get_super_info
 from src.core.payload_extract import extract_partitions_from_payload
 from src.core.utils import JsonEdit, Sdat2img, gettype, is_empty_img
@@ -1001,15 +1001,14 @@ def prepare_flashable_dir(project_root: str | Path, repo_root: Path | None = Non
 
 
 # ---------------------------------------------------------------------------
-# Stage 4.5: UR-SOURCE Framework Mods (config.env driven)
+# Stage 4.5 / 4.6: UR-SOURCE Framework & APK Mods (config.env driven)
 # ---------------------------------------------------------------------------
 
-def load_framework_mod_config(repo_root: Path | None = None) -> list[str]:
-    """Parse ``config.env`` and return the ordered list of enabled framework mods."""
+def _parse_config_env(repo_root: Path | None = None) -> dict[str, str]:
     root = Path(repo_root) if repo_root else REPO_ROOT
     cfg_path = root / "config.env"
     if not cfg_path.is_file():
-        return []
+        return {}
     flags: dict[str, str] = {}
     for raw in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = raw.strip()
@@ -1017,12 +1016,37 @@ def load_framework_mod_config(repo_root: Path | None = None) -> list[str]:
             continue
         key, _, val = line.partition("=")
         flags[key.strip()] = val.strip().lower()
+    return flags
+
+
+def load_framework_mod_config(repo_root: Path | None = None) -> list[str]:
+    """Parse ``config.env`` and return the ordered list of enabled framework mods."""
+    flags = _parse_config_env(repo_root)
     if flags.get("enable_framework_mods", "false") != "true":
         return []
     return [
         key for key in framework_mods.FRAMEWORK_MOD_KEYS
         if flags.get(key, "false") == "true"
     ]
+
+
+def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
+    """Parse ``config.env`` and return enabled APK mods grouped by APK."""
+    flags = _parse_config_env(repo_root)
+    if flags.get("enable_apk_mods", "false") != "true":
+        return {"systemui": [], "settings": [], "powerkeeper": [], "provision": []}
+
+    def _pick(group_flag: str, keys: tuple[str, ...]) -> list[str]:
+        if flags.get(group_flag, "false") != "true":
+            return []
+        return [k for k in keys if flags.get(k, "false") == "true"]
+
+    return {
+        "systemui": _pick("enable_systemui_mods", apk_mods.SYSTEMUI_MOD_KEYS),
+        "settings": _pick("enable_settings_mods", apk_mods.SETTINGS_MOD_KEYS),
+        "powerkeeper": _pick("enable_powerkeeper_mods", apk_mods.POWERKEEPER_MOD_KEYS),
+        "provision": _pick("enable_provision_mods", apk_mods.PROVISION_MOD_KEYS),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1035,6 +1059,7 @@ def run_pipeline(
     delete_source_zip: bool = False,
     repo_root: Path | None = None,
     disable_framework_mods: bool = False,
+    disable_apk_mods: bool = False,
 ) -> Path:
     proj = Path(project_dir).resolve()
     proj.mkdir(parents=True, exist_ok=True)
@@ -1054,6 +1079,10 @@ def run_pipeline(
         enabled_fw_mods = load_framework_mod_config(repo_root=root)
         if enabled_fw_mods:
             framework_mods.run_framework_mods(proj, enabled_fw_mods)
+    if not disable_apk_mods:
+        apk_mod_cfg = load_apk_mod_config(repo_root=root)
+        if any(apk_mod_cfg.values()):
+            apk_mods.run_apk_mods(source_dir, apk_mod_cfg)
     repack_logical_partitions(source_dir, output_dir, repo_root=root)
     repack_super(proj, source_dir, output_dir, repo_root=root)
     prepare_flashable_dir(proj, repo_root=root)
@@ -1063,11 +1092,12 @@ def run_pipeline(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Headless UR-SOURCE ROM unpack/repack pipeline with optional framework mods.")
+    parser = argparse.ArgumentParser(description="Headless UR-SOURCE ROM unpack/repack pipeline with optional framework & APK mods.")
     parser.add_argument("--rom", required=True, help="Path to stock ROM .zip or payload.bin")
     parser.add_argument("--project-dir", required=True, help="Output project directory (will contain HyperUR/, images/, HyperUR_firmware.txt, flash scripts)")
     parser.add_argument("--delete-source-zip", action="store_true", help="Delete the source ROM zip right after extraction to save disk space")
     parser.add_argument("--disable-framework-mods", action="store_true", help="Skip Stage 4.5 framework mods regardless of config.env")
+    parser.add_argument("--disable-apk-mods", action="store_true", help="Skip Stage 4.6 APK mods regardless of config.env")
     return parser.parse_args(argv)
 
 
@@ -1078,6 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
         project_dir=args.project_dir,
         delete_source_zip=args.delete_source_zip,
         disable_framework_mods=args.disable_framework_mods,
+        disable_apk_mods=args.disable_apk_mods,
     )
     return 0
 

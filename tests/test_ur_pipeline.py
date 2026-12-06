@@ -339,6 +339,101 @@ class TestUrPipeline(unittest.TestCase):
             for stale in ("framework_unpacked", "services_unpacked", "miui_framework_unpacked", "miui_services_unpacked", "framework.jar", "services.jar", "smali.jar", "baksmali.jar"):
                 self.assertFalse((source / stale).exists(), f"Stale staging artifact left behind: {stale}")
 
+    def test_apk_mods_headless_import_and_config(self) -> None:
+        from scripts.ur_pipeline import load_apk_mod_config
+
+        real_import = builtins.__import__
+
+        def blocking_import(name, *args, **kwargs):
+            if name == "tkinter" or name.startswith("tkinter."):
+                raise ModuleNotFoundError("No module named 'tkinter'")
+            return real_import(name, *args, **kwargs)
+
+        builtins.__import__ = blocking_import
+        try:
+            mod = importlib.import_module("src.core.apk_mods")
+            importlib.reload(mod)
+            self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 5)
+            self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 6)
+            self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 3)
+            self.assertEqual(len(mod.PROVISION_MOD_KEYS), 1)
+        finally:
+            builtins.__import__ = real_import
+
+        cfg = load_apk_mod_config(repo_root=REPO_ROOT)
+        self.assertEqual(len(cfg["systemui"]), 5)
+        self.assertEqual(len(cfg["settings"]), 6)
+        self.assertEqual(len(cfg["powerkeeper"]), 3)
+        self.assertEqual(len(cfg["provision"]), 1)
+
+    def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
+        import shutil
+        from src.core import apk_mods
+
+        # 1. Verify APKEditor.jar launches cleanly under local Java
+        if shutil.which("java"):
+            apk_editor = REPO_ROOT / "bin" / "apktool" / "APKEditor.jar"
+            proc = subprocess.run(
+                ["java", "-jar", str(apk_editor), "-v"],
+                capture_output=True, text=True,
+            )
+            combined = proc.stdout + proc.stderr
+            self.assertIn("APKEditor", combined)
+
+        # 2. Verify key APK handlers on synthetic decompiled trees
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+
+            # SystemUI: fix_recompile + _stage_systemui_force_max_fps + _handle_fix_notification_systemui
+            sysui_src = source / "MiuiSystemUI_apk_src"
+            styles = sysui_src / "resources" / "package_1" / "res" / "values" / "styles.xml"
+            styles.parent.mkdir(parents=True, exist_ok=True)
+            styles.write_text('<resources><item name="x">@style/null</item></resources>\n', encoding="utf-8")
+            notif_smali = sysui_src / "smali" / "classes" / "com" / "android" / "systemui" / "statusbar" / "notification" / "utils" / "NotificationUtil.smali"
+            notif_smali.parent.mkdir(parents=True, exist_ok=True)
+            notif_smali.write_text("    sget-boolean v0, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z\n", encoding="utf-8")
+
+            apk_mods.fix_recompile(str(source))
+            self.assertIn("@null", styles.read_text(encoding="utf-8"))
+            self.assertNotIn("@style/null", styles.read_text(encoding="utf-8"))
+
+            self.assertTrue(apk_mods._stage_systemui_force_max_fps(str(sysui_src)))
+            staged_fps = sysui_src / "smali" / "classes" / "com" / "android" / "systemui" / "util" / "ForceMaxFps.smali"
+            self.assertTrue(staged_fps.is_file())
+            self.assertIn("Lcom/android/systemui/util/ForceMaxFps;", staged_fps.read_text(encoding="utf-8"))
+
+            apk_mods._handle_fix_notification_systemui(str(source), None)
+            self.assertIn("Lmiui/hyperur/Build;->IS_UR_BUILD:Z", notif_smali.read_text(encoding="utf-8"))
+            self.assertTrue((sysui_src / "smali" / "classes" / "miui" / "hyperur" / "Build.smali").is_file())
+
+            # PowerKeeper: _handle_thermal_manager + _handle_fix_notification_powerkeeper
+            pk_src = source / "PowerKeeper_apk_src"
+            pk_cls = pk_src / "smali" / "classes" / "com" / "miui" / "powerkeeper" / "PowerKeeperApplication.smali"
+            pk_cls.parent.mkdir(parents=True, exist_ok=True)
+            pk_cls.write_text("    sget-boolean v1, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z\n", encoding="utf-8")
+
+            apk_mods._handle_thermal_manager(str(source), None)
+            self.assertTrue((pk_src / "smali" / "classes" / "com" / "thermalzk" / "ThermalHook.smali").is_file())
+
+            apk_mods._handle_fix_notification_powerkeeper(str(source), None)
+            self.assertIn("Lmiui/hyperur/Build;->IS_UR_BUILD:Z", pk_cls.read_text(encoding="utf-8"))
+            self.assertTrue((pk_src / "smali" / "classes" / "miui" / "hyperur" / "Build.smali").is_file())
+
+            # Settings: _handle_replace_logo_hyperur
+            settings_src = source / "Settings_apk_src"
+            logo_target = settings_src / "resources" / "package_1" / "res" / "layout" / "miui_version_card.xml"
+            logo_target.parent.mkdir(parents=True, exist_ok=True)
+            logo_target.write_text("<old/>\n", encoding="utf-8")
+
+            apk_mods._handle_replace_logo_hyperur(str(source), None)
+            self.assertNotEqual(logo_target.read_text(encoding="utf-8"), "<old/>\n")
+
+            # Cleanup staging removes temp *_apk_src dirs
+            apk_mods.cleanup_apk_staging(source)
+            self.assertFalse(sysui_src.exists())
+            self.assertFalse(pk_src.exists())
+            self.assertFalse(settings_src.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

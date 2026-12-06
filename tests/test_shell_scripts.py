@@ -47,22 +47,27 @@ class TestRepoAndShellScripts(unittest.TestCase):
             "bin/media",
             "bin/overlay_language",
             "bin/debloat",
-            "bin/redivision",
             "bin/script2flash",
-            "bin/apktool/APKEditor.jar",
         ]
         present = [rel for rel in forbidden if (REPO_ROOT / rel).exists()]
-        self.assertEqual(present, [], f"Forbidden non-framework patch paths still present: {present}")
+        self.assertEqual(present, [], f"Forbidden legacy/non-APK patch paths still present: {present}")
 
-        required_fw_assets = [
+        required_assets = [
             "bin/apktool/baksmali.jar",
             "bin/apktool/smali.jar",
+            "bin/apktool/APKEditor.jar",
+            "bin/redivision/redivision.jar",
             "bin/notification/Build.smali",
             "bin/dfs/SettingsHelper.smali",
             "bin/wukong_toolbox/framework/com/ur/manager/UrFrameworkBridge.smali",
+            "bin/maxfps/ForceMaxFps.smali",
+            "bin/themal/thermalzk/ThermalHook.smali",
+            "bin/logo/layout/miui_version_card.xml",
+            "bin/settings_hero/assets/ur_hero_bg.mp4",
+            "bin/settings_account_banner/assets/fonts/Evolve-Sans-Bold.otf",
         ]
-        missing = [rel for rel in required_fw_assets if not (REPO_ROOT / rel).is_file()]
-        self.assertEqual(missing, [], f"Missing required framework mod assets: {missing}")
+        missing = [rel for rel in required_assets if not (REPO_ROOT / rel).is_file()]
+        self.assertEqual(missing, [], f"Missing required framework/APK mod assets: {missing}")
 
     def test_text_scripts_have_lf_line_endings(self) -> None:
         crlf_files = []
@@ -114,9 +119,12 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("gdrive_folder_id=1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI", cfg)
         self.assertIn("telegram_channel_id=-1004429951125", cfg)
         self.assertIn("enable_framework_mods=true", cfg)
+        self.assertIn("enable_apk_mods=true", cfg)
 
         upload_sh = (REPO_ROOT / "uploadROM.sh").read_text(encoding="utf-8")
+        self.assertIn('build_type="FullMod"', upload_sh)
         self.assertIn('build_type="FrameworkMod"', upload_sh)
+        self.assertIn('build_type="ApkMod"', upload_sh)
         self.assertIn('build_type="PureStock"', upload_sh)
         self.assertIn('drive_target_path="${device_code}/"', upload_sh)
         self.assertIn("HyperUR/super.img", upload_sh)

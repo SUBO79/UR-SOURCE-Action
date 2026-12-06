@@ -53,8 +53,14 @@ else
     os_type="HyperOS"
 fi
 
-if [[ "$(config_flag enable_framework_mods)" == "true" ]]; then
+fw_mods_on=$(config_flag enable_framework_mods)
+apk_mods_on=$(config_flag enable_apk_mods)
+if [[ "$fw_mods_on" == "true" && "$apk_mods_on" == "true" ]]; then
+    build_type="FullMod"
+elif [[ "$fw_mods_on" == "true" ]]; then
     build_type="FrameworkMod"
+elif [[ "$apk_mods_on" == "true" ]]; then
+    build_type="ApkMod"
 else
     build_type="PureStock"
 fi

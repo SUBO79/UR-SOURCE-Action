@@ -27,6 +27,31 @@ on:
         required: false
         default: true
         type: boolean
+      enable_apk_mods:
+        description: 'Apply UR-SOURCE APK mods (MiuiSystemUI, Settings, PowerKeeper, Provision)'
+        required: false
+        default: true
+        type: boolean
+      enable_systemui_mods:
+        description: 'Apply MiuiSystemUI.apk mods'
+        required: false
+        default: true
+        type: boolean
+      enable_settings_mods:
+        description: 'Apply Settings.apk mods'
+        required: false
+        default: true
+        type: boolean
+      enable_powerkeeper_mods:
+        description: 'Apply PowerKeeper.apk mods'
+        required: false
+        default: true
+        type: boolean
+      enable_provision_mods:
+        description: 'Apply Provision.apk mods'
+        required: false
+        default: true
+        type: boolean
       upload_gdrive:
         description: 'Upload final ROM ZIP to Google Drive'
         required: false
@@ -69,6 +94,11 @@ jobs:
           sed -i "s/^upload_gdrive=.*/upload_gdrive=${{ inputs.upload_gdrive }}/" config.env
           sed -i "s/^enable_framework_mods=.*/enable_framework_mods=${{ inputs.enable_framework_mods }}/" config.env
           sed -i "s/^wukong_toolbox=.*/wukong_toolbox=${{ inputs.wukong_toolbox }}/" config.env
+          sed -i "s/^enable_apk_mods=.*/enable_apk_mods=${{ inputs.enable_apk_mods }}/" config.env
+          sed -i "s/^enable_systemui_mods=.*/enable_systemui_mods=${{ inputs.enable_systemui_mods }}/" config.env
+          sed -i "s/^enable_settings_mods=.*/enable_settings_mods=${{ inputs.enable_settings_mods }}/" config.env
+          sed -i "s/^enable_powerkeeper_mods=.*/enable_powerkeeper_mods=${{ inputs.enable_powerkeeper_mods }}/" config.env
+          sed -i "s/^enable_provision_mods=.*/enable_provision_mods=${{ inputs.enable_provision_mods }}/" config.env
           cat config.env
 
       - name: Setup Google Drive Token

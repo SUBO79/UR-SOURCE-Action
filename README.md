@@ -9,9 +9,11 @@ GitHub Actions pipeline for unpacking, applying **UR-SOURCE framework mods**, an
 4. **Unpack logical partitions** (`extract.erofs`, `imgextractor`, `imgkit`) and write `build/rom/HyperUR_firmware.txt`.
 5. **Stage 4.5 — Framework Mods** (`src/core/framework_mods.py`, toggleable via `config.env` / workflow inputs):
    - Stages and decompiles `framework.jar`, `services.jar`, `miui-framework.jar`, `miui-services.jar` (`baksmali.jar`), applies enabled UR-SOURCE framework patches (`disable_signature_verification`, `disable_flag_secure`, `fix_theme_reset`, `fix_notification`, `enable_floating_window_all_app`, `increase_number_of_floating_windows`, `wukong_toolbox`, `enhanced_keyboard`, `dark_app_mode`, `enable_cts`, `disable_thermal_brightness`, `allow_apk_downgrade`), reassembles (`smali.jar` + `jar cfM`), and restores back into `Source/system/` and `Source/system_ext/`.
-6. **Repack logical partitions** (`fspatch` + `contextpatch` + `mkfs.erofs` / `make_ext4fs` / `mkfs.f2fs`) with a per-partition summary and eager cleanup of `Source/<part>/`.
-7. **Repack `super.img`** (`getsuper` + `DEVICE_SUPER_SIZE_OVERRIDES` + `lpmake` Virtual-AB sparse -> `build/rom/HyperUR/super.img`).
-8. **Stage flashable ROM** (remove `images/recovery.img`, copy `bin/flash/*`, remove `Source/`) and ZIP + upload to Google Drive (`1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI/<device_code>/`).
+6. **Stage 4.6 — APK Mods** (`src/core/apk_mods.py`, toggleable per-APK via `config.env` / workflow inputs):
+   - Uses `APKEditor.jar` (and `redivision.jar` for OS3 A15 SystemUI) to decompile, patch, recompile, and restore `MiuiSystemUI.apk`, `Settings.apk`, `PowerKeeper.apk`, and `Provision.apk`.
+7. **Repack logical partitions** (`fspatch` + `contextpatch` + `mkfs.erofs` / `make_ext4fs` / `mkfs.f2fs`) with a per-partition summary and eager cleanup of `Source/<part>/`.
+8. **Repack `super.img`** (`getsuper` + `DEVICE_SUPER_SIZE_OVERRIDES` + `lpmake` Virtual-AB sparse -> `build/rom/HyperUR/super.img`).
+9. **Stage flashable ROM** (remove `images/recovery.img`, copy `bin/flash/*`, remove `Source/`) and ZIP + upload to Google Drive (`1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI/<device_code>/`).
 
 ## Running Locally / Tests
 ```bash

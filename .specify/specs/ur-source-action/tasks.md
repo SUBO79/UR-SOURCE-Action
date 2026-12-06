@@ -6,3 +6,4 @@
 - [x] T4: Rewrite `config.env`, `build.sh`, `uploadROM.sh`, `.github/workflows/build.yml`, `.gitignore`, `README.md`, and `.specify/` docs
 - [x] T5: Write `tests/test_ur_pipeline.py`, update `tests/test_shell_scripts.py`, normalize LF line endings, and verify full test suite passes
 - [x] T6: Add Stage 4.5 UR-SOURCE framework mods (`src/core/framework_mods.py` + `bin/{apktool,dfs,notification,wukong_toolbox}`) with Linux path fixes, OpenJDK 17 in CI, and end-to-end JAR cycle unit test
+- [x] T7: Add Stage 4.6 UR-SOURCE APK mods (`src/core/apk_mods.py` for MiuiSystemUI, Settings, PowerKeeper, Provision + `bin/{apktool/APKEditor.jar,redivision,maxfps,themal,logo,settings_hero,settings_account_banner}`) with per-APK CI toggles and unit tests
