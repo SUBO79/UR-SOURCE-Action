@@ -130,7 +130,8 @@ class TestRepoAndShellScripts(unittest.TestCase):
         upload_sh = (REPO_ROOT / "uploadROM.sh").read_text(encoding="utf-8")
         self.assertIn('build_type="Full"', upload_sh)
         self.assertIn('build_type="PureStock"', upload_sh)
-        self.assertIn('drive_target_path="${device_code}/"', upload_sh)
+        self.assertIn('os_folder="$rom_os"', upload_sh)
+        self.assertIn('drive_target_path="${device_code}/${os_folder}/"', upload_sh)
         self.assertIn("HyperUR/super.img", upload_sh)
 
 

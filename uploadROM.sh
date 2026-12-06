@@ -92,7 +92,14 @@ repack "Build completed: $output_file"
 upload_gdrive=$(config_flag upload_gdrive)
 folder_id="${GDRIVE_FOLDER_ID:-$(config_flag gdrive_folder_id)}"
 [[ "$folder_id" == "false" ]] && folder_id=""
-drive_target_path="${device_code}/"
+if [[ "$rom_os" =~ ^OS[0-9]+$ || "$rom_os" == "MIUI" ]]; then
+    os_folder="$rom_os"
+elif [[ "$base_rom_code" =~ ^(OS[0-9]+) ]]; then
+    os_folder="${BASH_REMATCH[1]}"
+else
+    os_folder="$rom_os"
+fi
+drive_target_path="${device_code}/${os_folder}/"
 
 if [[ "$upload_gdrive" == "true" && -s "$work_dir/token.pickle" && -n "$folder_id" ]]; then
     upload "Uploading to Google Drive (${drive_target_path})..."
