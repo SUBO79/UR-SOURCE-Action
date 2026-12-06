@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import unittest
@@ -69,6 +70,7 @@ class TestRepoAndShellScripts(unittest.TestCase):
             "bin/prop/build.prop",
             "bin/q_fix/q_fix",
             "bin/flash/cust.img",
+            "bin/flash/UR_Flashing_Tool_Windows.bat",
         ]
         missing = [rel for rel in required_assets if not (REPO_ROOT / rel).is_file()]
         self.assertEqual(missing, [], f"Missing required mod assets: {missing}")
@@ -132,7 +134,17 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn('build_type="PureStock"', upload_sh)
         self.assertIn('os_folder="$rom_os"', upload_sh)
         self.assertIn('drive_target_path="${device_code}/${os_folder}/"', upload_sh)
+        self.assertIn('zip -r -X "$raw_zip" ./*', upload_sh)
         self.assertIn("HyperUR/super.img", upload_sh)
+
+        gitattrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.bat binary", gitattrs)
+        self.assertIn("*.exe binary", gitattrs)
+        self.assertIn("*.dll binary", gitattrs)
+
+        bat_bytes = (REPO_ROOT / "bin" / "flash" / "UR_Flashing_Tool_Windows.bat").read_bytes()
+        self.assertIn(b"\r\n", bat_bytes)
+        self.assertIsNone(re.search(rb"(?<!\r)\n", bat_bytes), "UR_Flashing_Tool_Windows.bat must use CRLF")
 
 
 if __name__ == "__main__":

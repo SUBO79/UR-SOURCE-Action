@@ -78,7 +78,7 @@ rm -f "$raw_zip"
 repack "Zipping flashable ROM package from $stage_dir"
 find "$stage_dir" -exec touch -t 200901010000.00 {} + 2>/dev/null || true
 pushd "$stage_dir" >/dev/null || exit 1
-zip -r "$raw_zip" ./*
+zip -r -X "$raw_zip" ./*
 popd >/dev/null || exit 1
 
 hash=$(md5sum "$raw_zip" | head -c 5)

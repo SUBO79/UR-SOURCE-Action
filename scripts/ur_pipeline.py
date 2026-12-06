@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -509,7 +510,7 @@ def write_ur_info_rom(project_dir: str | Path) -> tuple[bool, dict[str, str]]:
         output_dir = os.path.dirname(project_dir.rstrip("/\\"))
 
     firmware_info_path = os.path.join(output_dir, "HyperUR_firmware.txt")
-    with open(firmware_info_path, "w", encoding="utf-8", newline="\n") as fh:
+    with open(firmware_info_path, "w", encoding="utf-8", newline="\r\n") as fh:
         fh.write(f"Codename={device}\n")
         fh.write(f"Device name={marketname}\n")
         fh.write(f"MI version={mi_incremental}\n")
@@ -1000,6 +1001,31 @@ def prepare_flashable_dir(project_root: str | Path, repo_root: Path | None = Non
             cust_dst.unlink()
         shutil.move(str(cust_root), str(cust_dst))
         print("[OK] Moved cust.img -> images/cust.img", flush=True)
+
+    # Ensure Windows batch scripts keep pure CRLF line endings and executables have +x
+    exec_rel_paths = {
+        "META-INF/linux/fastboot",
+        "META-INF/macos/fastboot",
+        "META-INF/com/google/android/update-binary",
+        "META-INF/arm64/binary",
+        "META-INF/arm64/script",
+    }
+    for fpath in proj.rglob("*"):
+        if not fpath.is_file():
+            continue
+        suffix = fpath.suffix.lower()
+        if suffix in (".bat", ".cmd"):
+            raw = fpath.read_bytes()
+            fixed = re.sub(rb"(?<!\r)\n", b"\r\n", raw)
+            if fixed != raw:
+                fpath.write_bytes(fixed)
+                print(f"[OK] Normalized CRLF for {fpath.relative_to(proj)}", flush=True)
+        rel_posix = fpath.relative_to(proj).as_posix()
+        if suffix in (".exe", ".dll", ".bat", ".cmd") or rel_posix in exec_rel_paths:
+            try:
+                os.chmod(fpath, 0o755)
+            except OSError:
+                pass
 
     source_dir = proj / "Source"
     if source_dir.is_dir():

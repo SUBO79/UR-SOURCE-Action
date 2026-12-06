@@ -76,6 +76,7 @@ class TestUrPipeline(unittest.TestCase):
                     "Android release=16",
                 ],
             )
+            self.assertIn(b"\r\n", (proj / "HyperUR_firmware.txt").read_bytes())
 
     def test_consolidate_to_images_keeps_payload_and_logical_partitions(self) -> None:
         from scripts.ur_pipeline import consolidate_to_images
@@ -176,16 +177,18 @@ class TestUrPipeline(unittest.TestCase):
             (proj / "images" / "vbmeta.img").write_bytes(b"vbm")
             (proj / "Source" / "dummy.txt").write_text("x", encoding="utf-8")
             (proj / "HyperUR" / "super.img").write_bytes(b"sup")
+            (proj / "lf_sample.bat").write_bytes(b"@echo off\necho hi\n")
 
             prepare_flashable_dir(proj, repo_root=REPO_ROOT)
 
             self.assertFalse((proj / "images" / "recovery.img").exists())
             self.assertTrue((proj / "images" / "vbmeta.img").is_file())
             self.assertFalse((proj / "Source").exists())
-            self.assertTrue(
-                (proj / "UR_Flashing_Tool_Windows.bat").is_file()
-                or (proj / "UR_Flashing_Tool_Windows.exe").is_file()
-            )
+            self.assertTrue((proj / "UR_Flashing_Tool_Windows.bat").is_file())
+            bat_bytes = (proj / "UR_Flashing_Tool_Windows.bat").read_bytes()
+            self.assertIn(b"\r\n", bat_bytes)
+            self.assertEqual(bat_bytes.count(b"\n"), bat_bytes.count(b"\r\n"))
+            self.assertEqual((proj / "lf_sample.bat").read_bytes(), b"@echo off\r\necho hi\r\n")
             self.assertTrue((proj / "images" / "cust.img").is_file())
             self.assertFalse((proj / "cust.img").exists())
             self.assertTrue((proj / "META-INF").is_dir())
