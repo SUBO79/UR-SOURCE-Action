@@ -618,11 +618,11 @@ def export_and_decompile_miui_systemui(project_dir: str, work_dir: str = None) -
 
     android_major = tk_get_android_major(project_dir)
     is_a15 = (android_major == 15) if android_major is not None else (APK_EDITOR_FRAMEWORK_VERSION == 35)
-    is_os3_a15 = (os_key == 'OS3') and is_a15
 
-    if is_os3_a15:
+    if is_a15:
+        os_label = os_key or 'A15'
         if not redivision_ready or not os.path.isfile(redivision_dst):
-            print(f"\n[ERROR] ROM là OS3 A15 nhưng không tìm thấy {REDIVISION_JAR_NAME} tại {redivision_src}")
+            print(f"\n[ERROR] ROM là Android 15 ({os_label}) nhưng không tìm thấy {REDIVISION_JAR_NAME} tại {redivision_src}")
             return
         try:
             if os.path.exists(redivision_apk):
@@ -633,7 +633,7 @@ def export_and_decompile_miui_systemui(project_dir: str, work_dir: str = None) -
                 REDIVISION_JAR_NAME,
                 MIUI_SYSTEM_UI_APK_NAME,
             ]
-            print(f"\n[OK] Phát hiện ROM OS3 A15, đang chạy {REDIVISION_JAR_NAME} {MIUI_SYSTEM_UI_APK_NAME} ...")
+            print(f"\n[OK] Phát hiện ROM Android 15 ({os_label}), đang chạy {REDIVISION_JAR_NAME} {MIUI_SYSTEM_UI_APK_NAME} ...")
             rediv_result = subprocess.run(cmd_rediv, capture_output=True, text=True, cwd=dest_dir)
             if rediv_result.stdout and rediv_result.stdout.strip():
                 print(rediv_result.stdout.strip())
@@ -784,7 +784,34 @@ def recompile_miui_systemui(output_dir: str, project_dir: str = None) -> bool:
         
         print(f"\n[OK] Đang build lại {MIUI_SYSTEM_UI_APK_NAME} từ {apk_src_dir} ...")
         result = subprocess.run(cmd, capture_output=True, text=True, cwd=output_dir)
-        
+
+        if result.returncode != 0:
+            combined_err = (result.stderr or "") + "\n" + (result.stdout or "")
+            if "Unsigned short value out of range" in combined_err:
+                rediv_jar = os.path.join(output_dir, "redivision.jar")
+                if not os.path.isfile(rediv_jar):
+                    rediv_jar = os.path.join(cwd_path, "bin", "redivision", "redivision.jar")
+                if os.path.isfile(rediv_jar):
+                    print(
+                        f"\n[INFO] Phát hiện tràn giới hạn 65535 DEX khi build {MIUI_SYSTEM_UI_APK_NAME}, "
+                        f"đang chạy redivision.jar trên thư mục giải nén và build lại..."
+                    )
+                    rediv_res = subprocess.run(
+                        ["java", "-jar", rediv_jar, apk_src_dir],
+                        capture_output=True,
+                        text=True,
+                        cwd=output_dir,
+                    )
+                    if rediv_res.stdout and rediv_res.stdout.strip():
+                        print(rediv_res.stdout.strip())
+                    if rediv_res.returncode == 0:
+                        if os.path.exists(output_apk):
+                            os.remove(output_apk)
+                        result = subprocess.run(cmd, capture_output=True, text=True, cwd=output_dir)
+                    else:
+                        rerr = (rediv_res.stderr or rediv_res.stdout or "").strip()
+                        print(f"\n[WARN] redivision.jar trên thư mục giải nén thất bại: {rerr}")
+
         if result.returncode != 0:
             err = (result.stderr or result.stdout or "").strip()
             if err:

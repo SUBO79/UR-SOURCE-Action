@@ -775,6 +775,63 @@ class TestUrPipeline(unittest.TestCase):
                 )
                 self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
 
+    def test_systemui_redivision_runs_on_os2_a15(self) -> None:
+        import contextlib
+        import io
+        import shutil
+        import zipfile
+        from src.core import apk_mods
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        rediv_jar = REPO_ROOT / "bin" / "redivision" / "redivision.jar"
+        if not (shutil.which("java") and smali_jar.is_file() and rediv_jar.is_file()):
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            sys_prop = source / "system" / "system" / "build.prop"
+            sys_prop.parent.mkdir(parents=True, exist_ok=True)
+            sys_prop.write_text(
+                "ro.build.version.sdk=35\n"
+                "ro.build.version.release=15\n"
+                "ro.mi.os.version.incremental=OS2.0.10.0.VNBCNXM\n",
+                encoding="utf-8",
+            )
+
+            # Build a minimal valid classes.dex via smali.jar
+            smali_dir = Path(tmp) / "dummy_smali"
+            cls_file = smali_dir / "com" / "example" / "Dummy.smali"
+            cls_file.parent.mkdir(parents=True, exist_ok=True)
+            cls_file.write_text(
+                ".class public Lcom/example/Dummy;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method public constructor <init>()V\n"
+                "    .locals 0\n"
+                "    invoke-direct {p0}, Ljava/lang/Object;-><init>()V\n"
+                "    return-void\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+            dex_path = Path(tmp) / "classes.dex"
+            r = subprocess.run(
+                ["java", "-jar", str(smali_jar), "a", str(smali_dir), "-o", str(dex_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            apk_path = source / "system_ext" / "priv-app" / "MiuiSystemUI" / "MiuiSystemUI.apk"
+            apk_path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.write(dex_path, "classes.dex")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                apk_mods.export_and_decompile_miui_systemui(str(source))
+            out = buf.getvalue()
+            self.assertIn("Phát hiện ROM Android 15 (OS2)", out)
+            self.assertIn("Đã thay thế MiuiSystemUI.apk bằng MiuiSystemUI_redivision.apk", out)
+
 
 if __name__ == "__main__":
     unittest.main()
