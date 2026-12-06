@@ -424,7 +424,7 @@ class TestUrPipeline(unittest.TestCase):
             self.assertIn("Lmiui/hyperur/Build;->IS_UR_BUILD:Z", pk_cls.read_text(encoding="utf-8"))
             self.assertTrue((pk_src / "smali" / "classes" / "miui" / "hyperur" / "Build.smali").is_file())
 
-            # Settings: _handle_replace_logo_hyperur
+            # Settings: _handle_replace_logo_hyperur + _handle_my_device_hero_bg (A15)
             settings_src = source / "Settings_apk_src"
             logo_target = settings_src / "resources" / "package_1" / "res" / "layout" / "miui_version_card.xml"
             logo_target.parent.mkdir(parents=True, exist_ok=True)
@@ -432,6 +432,38 @@ class TestUrPipeline(unittest.TestCase):
 
             apk_mods._handle_replace_logo_hyperur(str(source), None)
             self.assertNotEqual(logo_target.read_text(encoding="utf-8"), "<old/>\n")
+
+            import xml.etree.ElementTree as ET
+
+            hero_layout = settings_src / "resources" / "package_1" / "res" / "layout" / "layout_my_device_bg.xml"
+            hero_layout.write_text(
+                "<?xml version='1.0' encoding='utf-8' ?>\n"
+                '<com.android.settings.device.RenderViewLayout android:id="@id/renderViewLayout" '
+                'xmlns:android="http://schemas.android.com/apk/res/android" />\n',
+                encoding="utf-8",
+            )
+            my_device_smali = (
+                settings_src / "smali" / "classes" / "com" / "android" / "settings" / "device" / "MiuiMyDeviceSettings.smali"
+            )
+            my_device_smali.parent.mkdir(parents=True, exist_ok=True)
+            my_device_smali.write_text(
+                ".method private startRuntimeShader()V\n"
+                "    .registers 2\n"
+                "    const/4 v0, 0x1\n"
+                "    return-void\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+
+            apk_mods._handle_my_device_hero_bg(str(source), None)
+            patched_xml = hero_layout.read_text(encoding="utf-8")
+            self.assertIn("com.android.settings.device.UrHeroBgView", patched_xml)
+            self.assertIn("@id/renderViewLayout", patched_xml)
+            self.assertNotIn("@id/bgEffectView", patched_xml)
+            ET.fromstring(patched_xml)
+            patched_smali = my_device_smali.read_text(encoding="utf-8")
+            self.assertIn("return-void", patched_smali)
+            self.assertNotIn("const/4 v0, 0x1", patched_smali)
 
             # Cleanup staging removes temp *_apk_src dirs
             apk_mods.cleanup_apk_staging(source)

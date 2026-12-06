@@ -3926,7 +3926,7 @@ def _handle_my_device_hero_bg(work_dir: str, settings) -> None:
             "<?xml version='1.0' encoding='utf-8' ?>\n"
             '<FrameLayout android:layout_width="fill_parent"\n'
             '             android:layout_height="fill_parent" xmlns:android="http://schemas.android.com/apk/res/android">\n'
-            '  <com.android.settings.device.UrHeroBgView android:id="@id/bgEffectView"\n'
+            '  <com.android.settings.device.UrHeroBgView\n'
             '                android:layout_width="fill_parent"\n'
             '                android:layout_height="fill_parent" />\n'
             '  <com.android.settings.device.RenderViewLayout android:id="@id/renderViewLayout"\n'
