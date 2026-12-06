@@ -360,7 +360,7 @@ class TestUrPipeline(unittest.TestCase):
             importlib.reload(mod)
             self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 5)
             self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 6)
-            self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 3)
+            self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 7)
             self.assertEqual(len(mod.PROVISION_MOD_KEYS), 1)
         finally:
             builtins.__import__ = real_import
@@ -368,7 +368,7 @@ class TestUrPipeline(unittest.TestCase):
         cfg = load_apk_mod_config(repo_root=REPO_ROOT)
         self.assertEqual(len(cfg["systemui"]), 5)
         self.assertEqual(len(cfg["settings"]), 6)
-        self.assertEqual(len(cfg["powerkeeper"]), 3)
+        self.assertEqual(len(cfg["powerkeeper"]), 7)
         self.assertEqual(len(cfg["provision"]), 1)
 
     def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
@@ -582,6 +582,198 @@ class TestUrPipeline(unittest.TestCase):
             sys_bp = (sys_root / "build.prop").read_text(encoding="utf-8")
             self.assertIn("ro.product.ur_device=ur_global", sys_bp)
             self.assertIn("ro.control_privapp_permissions=log", sys_bp)
+
+    def test_powerkeeper_four_new_mods_and_smali_compile(self) -> None:
+        import base64
+        import hashlib
+        import json
+        import shutil
+        from src.core import apk_mods
+
+        # 1. Synthetic PowerKeeper tree: verify all 4 new mods + dynamic R8 scan + idempotency
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            pk_src = source / "PowerKeeper_apk_src"
+            smali_cls = pk_src / "smali" / "classes"
+            assets = pk_src / "root" / "assets"
+
+            # R8 obfuscated class NOT in static _UR_POWERKEEPER_CLASSES (like A16 p/o.smali)
+            obf = smali_cls / "p" / "o.smali"
+            obf.parent.mkdir(parents=True, exist_ok=True)
+            obf.write_text(
+                ".class public Lp/o;\n.super Ljava/lang/Object;\n"
+                ".method public static x()Z\n"
+                "    .locals 1\n"
+                "    sget-boolean v0, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z\n"
+                "    const-string v0, \"CN\"\n"
+                "    return v0\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+
+            # Assets: smartfps, overlay/international/local.config, local.config + md5, abnormal_consume, base.config
+            smart_cfg = assets / "smartfps" / "amethyst" / "fps_local.config"
+            smart_cfg.parent.mkdir(parents=True, exist_ok=True)
+            smart_payload = {
+                "fps_smart_group": {"list60": "com.google.android.apps.maps,com.ss.android.ugc.aweme"},
+                "fps_top_video_pkg": "com.google.android.youtube",
+                "low_fps_group": {"lowFpsSwitch": "true", "blacklistAtyName_camera": "foo"},
+                "input_audio_group": {"inputSwitch": True, "audioSwitch": True, "audio_list60": "com.tencent.mm"},
+                "fps_top_short_video_pkg": {"shortVideoSwitch": "true", "pkgName": "com.zhiliaoapp.musically"},
+                "full_screen_fps_group": {"full_screen": "com.qiyi.video", "video_lower_fps": "com.miui.video"},
+                "tp_idle_pkg": "com.android.chrome",
+            }
+            smart_cfg.write_bytes(base64.encodebytes(json.dumps(smart_payload).encode("utf-8")))
+
+            intl_cfg = assets / "overlay" / "international" / "local.config"
+            intl_cfg.parent.mkdir(parents=True, exist_ok=True)
+            intl_cfg.write_bytes(
+                base64.encodebytes(
+                    json.dumps(
+                        {
+                            "fps_group": {"list60": "com.google.android.apps.maps"},
+                            "fps_smart_group": {"list60": "com.google.android.dialer"},
+                            "fps_top_video_pkg": "com.google.android.youtube",
+                            "tp_idle_pkg": "com.facebook.katana",
+                        }
+                    ).encode("utf-8")
+                )
+            )
+
+            local_cfg = assets / "local.config"
+            local_cfg.write_bytes(
+                base64.encodebytes(json.dumps({"feature_list": [], "app_list": []}).encode("utf-8"))
+            )
+            (assets / "local.config.md5").write_text("00000000000000000000000000000000  md5_checklist\n", encoding="utf-8")
+
+            abnormal_cfg = assets / "abnormal_consume.config"
+            abnormal_cfg.write_text(
+                json.dumps({"app_list": json.dumps([{"app_name": "android", "policy_list": []}])}),
+                encoding="utf-8",
+            )
+
+            base_cfg = assets / "union_power" / "common" / "base.config"
+            base_cfg.parent.mkdir(parents=True, exist_ok=True)
+            base_cfg.write_bytes(
+                base64.encodebytes(
+                    json.dumps({"clear_unactive_music_apps": {"fucSwitch": "true", "param": "x"}}).encode("utf-8")
+                )
+            )
+
+            # Run handlers (twice to verify idempotency)
+            for _ in range(2):
+                apk_mods._handle_fix_notification_powerkeeper(str(source), None)
+                apk_mods._handle_disable_cloud_powerkeeper(str(source), None)
+                apk_mods._handle_unlock_smart_fps(str(source), None)
+                apk_mods._handle_anti_kill_powerkeeper(str(source), None)
+                apk_mods._handle_disable_telemetry_powerkeeper(str(source), None)
+
+            # Dynamic R8 scan patched e/e.smali IS_INTERNATIONAL_BUILD without clobbering "CN"
+            obf_out = obf.read_text(encoding="utf-8")
+            self.assertIn("Lmiui/hyperur/Build;->IS_UR_BUILD:Z", obf_out)
+            self.assertIn('"CN"', obf_out)
+
+            # Smart FPS configs cleared 60Hz lists while preserving tp_idle_pkg (LTPO idle)
+            smart_out, _ = apk_mods._pk_read_maybe_b64_json(str(smart_cfg))
+            self.assertEqual(smart_out["fps_smart_group"]["list60"], "")
+            self.assertEqual(smart_out["fps_top_video_pkg"], "")
+            self.assertEqual(smart_out["low_fps_group"]["lowFpsSwitch"], "false")
+            self.assertEqual(smart_out["fps_top_short_video_pkg"]["shortVideoSwitch"], "false")
+            self.assertEqual(smart_out["tp_idle_pkg"], "com.android.chrome")
+
+            intl_out, _ = apk_mods._pk_read_maybe_b64_json(str(intl_cfg))
+            self.assertEqual(intl_out["fps_group"]["list60"], "")
+            self.assertEqual(intl_out["fps_smart_group"]["list60"], "")
+            self.assertEqual(intl_out["fps_top_video_pkg"], "")
+            self.assertEqual(intl_out["tp_idle_pkg"], "com.facebook.katana")
+
+            # Anti-kill whitelists & MD5 refresh
+            abn_outer = json.loads(abnormal_cfg.read_text(encoding="utf-8"))
+            abn_names = {x["app_name"] for x in json.loads(abn_outer["app_list"])}
+            self.assertIn("com.zing.zalo", abn_names)
+            self.assertIn("org.telegram.messenger", abn_names)
+
+            loc_out, _ = apk_mods._pk_read_maybe_b64_json(str(local_cfg))
+            loc_names = {x["app_name"] for x in loc_out["app_list"]}
+            self.assertIn("com.zing.zalo", loc_names)
+            self.assertIn("com.facebook.orca", loc_names)
+            expected_md5 = hashlib.md5(local_cfg.read_bytes()).hexdigest()
+            self.assertTrue((assets / "local.config.md5").read_text(encoding="utf-8").startswith(expected_md5))
+
+            base_out, _ = apk_mods._pk_read_maybe_b64_json(str(base_cfg))
+            self.assertEqual(base_out["clear_unactive_music_apps"]["fucSwitch"], "false")
+
+        # 2. Real A15 & A16 PowerKeeper smali verification + smali.jar DEX compilation
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        if not (shutil.which("java") and smali_jar.is_file()):
+            return
+
+        real_targets = (
+            "com/miui/powerkeeper/cloudcontrol/CloudUpdateJobService.smali",
+            "com/miui/powerkeeper/cloudcontrol/HttpUtils.smali",
+            "com/miui/powerkeeper/statemachine/DisplayFrameSetting.smali",
+            "com/miui/powerkeeper/camera/KillCameraReceiver.smali",
+            "com/miui/powerkeeper/statemachine/ForceDozeController.smali",
+            "com/miui/powerkeeper/statemachine/PowerStateMachine.smali",
+            "com/miui/powerkeeper/powerchecker/PowerCheckerController.smali",
+            "com/miui/powerkeeper/tracker/TrackerManager$PrivacyPolicy.smali",
+            "com/miui/powerkeeper/feedbackcontrol/ThermalLogUploader.smali",
+            "com/miui/powerkeeper/resource/bigdata/resourcelight/GreenifyService.smali",
+            "com/miui/powerkeeper/resource/bigdata/resourcelight/PowerOnetrackManager.smali",
+            "com/miui/powerkeeper/dfs/fault/FaultReporter.smali",
+            "com/miui/powerkeeper/unionpower/powerseg/BpfDataReceiver.smali",
+            "e/e.smali",
+            "e/f.smali",
+            "f/c.smali",
+            "p/o.smali",
+        )
+
+        for ver_name in ("PowerKeeper_A15_apk_src", "PowerKeeper_A16_apk_src"):
+            real_root = REPO_ROOT.parent / ver_name
+            if not real_root.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "Source"
+                pk_src = source / "PowerKeeper_apk_src"
+                dst_cls = pk_src / "smali" / "classes"
+                copied = 0
+                for rel in real_targets:
+                    src_f = real_root / "smali" / "classes" / rel
+                    if src_f.is_file():
+                        dst_f = dst_cls / rel
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
+                        copied += 1
+                self.assertGreaterEqual(copied, 10, f"Too few real smali files copied for {ver_name}")
+
+                # Apply max_fps + all 4 new mods + upgraded fix_notification_powerkeeper together
+                apk_mods._handle_max_fps(str(source), None)
+                apk_mods._handle_unlock_smart_fps(str(source), None)
+                apk_mods._handle_fix_notification_powerkeeper(str(source), None)
+                apk_mods._handle_disable_cloud_powerkeeper(str(source), None)
+                apk_mods._handle_anti_kill_powerkeeper(str(source), None)
+                apk_mods._handle_disable_telemetry_powerkeeper(str(source), None)
+
+                # Verify DisplayFrameSetting has BOTH ForceMaxFps AND UnlockSmartFps patches
+                dfs_txt = (dst_cls / "com/miui/powerkeeper/statemachine/DisplayFrameSetting.smali").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("ForceMaxFps;->isForceMaxFps", dfs_txt)
+                self.assertIn("# UnlockSmartFps: lift 60Hz caps", dfs_txt)
+
+                # Assemble all patched smali files into a real DEX via smali.jar
+                out_dex = Path(tmp) / f"{ver_name}.dex"
+                proc = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(dst_cls), "-o", str(out_dex)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"smali.jar failed for {ver_name}:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
+                )
+                self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
 
 
 if __name__ == "__main__":

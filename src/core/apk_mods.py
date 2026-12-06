@@ -7,7 +7,10 @@ staging cleanup, and zero tkinter / GUI dependencies.
 
 from __future__ import annotations
 
+import base64
 import glob
+import hashlib
+import json
 import os
 import pathlib
 import re
@@ -261,9 +264,48 @@ def _handle_fix_notification_powerkeeper(work_dir, settings=None):
         print(f"\n[WARN] {label}: không tìm thấy thư mục classes* trong {smali_root}")
         return
     total_files, total_lines = _ur_patch_smali_tree(dex_dirs, _UR_POWERKEEPER_CLASSES, label)
+
+    # Dynamic scan for R8-obfuscated & newly added classes referencing IS_INTERNATIONAL_BUILD
+    known_rel = {p.replace("\\", "/") for p in _UR_POWERKEEPER_CLASSES}
+    extra_files = 0
+    extra_lines = 0
+    for dex_dir in dex_dirs:
+        for dirpath, _dirnames, filenames in os.walk(dex_dir):
+            for fname in filenames:
+                if not fname.endswith(".smali"):
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                rel = os.path.relpath(fpath, dex_dir).replace("\\", "/")
+                if rel in known_rel or rel == "miui/hyperur/Build.smali":
+                    continue
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                        original = fh.read()
+                except OSError:
+                    continue
+                if "Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z" not in original:
+                    continue
+                updated, count = _UR_PATTERN_IS_INTL.subn(
+                    r"\1\2, Lmiui/hyperur/Build;->IS_UR_BUILD:Z", original
+                )
+                if count > 0 and updated != original:
+                    try:
+                        with open(fpath, "w", encoding="utf-8", errors="ignore", newline="") as fh:
+                            fh.write(updated)
+                        extra_files += 1
+                        extra_lines += count
+                        print(f"[OK] {label} (dynamic): patched {rel} ({count} IS_INTERNATIONAL_BUILD)")
+                    except OSError as exc:
+                        print(f"[ERROR] {label} (dynamic): failed {rel}: {exc}")
+
+    total_files += extra_files
+    total_lines += extra_lines
     _ur_copy_build_smali(dex_dirs[0], label)
 
-    print(f"\n[OK] Done. Files: {total_files}, IS_INTERNATIONAL_BUILD refs: {total_lines}")
+    print(
+        f"\n[OK] Done. Files: {total_files} (dynamic: {extra_files}), "
+        f"IS_INTERNATIONAL_BUILD refs: {total_lines}"
+    )
 
 
 # Relative class paths taken from patch_systemui in bin/patcher.sh
@@ -4730,10 +4772,482 @@ SETTINGS_MOD_KEYS: tuple[str, ...] = (
     "my_account_banner",
 )
 
+# --- PowerKeeper Extended Mods (A15 + A16 compatible) ---
+
+_PK_WHITELIST_PKGS: tuple[str, ...] = (
+    "com.zing.zalo",
+    "com.facebook.orca",
+    "com.facebook.katana",
+    "com.facebook.lite",
+    "org.telegram.messenger",
+    "org.telegram.messenger.web",
+    "com.whatsapp",
+    "com.whatsapp.w4b",
+    "com.discord",
+    "com.instagram.android",
+    "com.locket.Locket",
+    "com.google.android.gm",
+    "com.viber.voip",
+    "jp.naver.line.android",
+    "com.vnid",
+)
+
+
+def _pk_stub_method(file_path: str, method_sig_regex: str, return_kind: str = "void") -> int:
+    """Replace non-abstract/non-native matching smali method bodies with a safe minimal stub."""
+    if not file_path or not os.path.isfile(file_path):
+        return 0
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+        content = fh.read()
+
+    if return_kind == "void":
+        stub_body = "\n    # UR-PK-STUB\n    .locals 0\n\n    return-void\n"
+    elif return_kind == "false":
+        stub_body = "\n    # UR-PK-STUB\n    .locals 1\n\n    const/4 v0, 0x0\n\n    return v0\n"
+    elif return_kind == "true":
+        stub_body = "\n    # UR-PK-STUB\n    .locals 1\n\n    const/4 v0, 0x1\n\n    return v0\n"
+    elif return_kind == "null":
+        stub_body = "\n    # UR-PK-STUB\n    .locals 1\n\n    const/4 v0, 0x0\n\n    return-object v0\n"
+    else:
+        raise ValueError(f"Unsupported return_kind: {return_kind}")
+
+    pattern = re.compile(
+        r"(^\.method\s+[^\r\n]*?" + method_sig_regex + r"[ \t]*\r?\n)(.*?)(\.end method)",
+        re.MULTILINE | re.DOTALL,
+    )
+    count = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal count
+        header, body, end_tag = match.group(1), match.group(2), match.group(3)
+        if " abstract " in header or " native " in header:
+            return match.group(0)
+        if "# UR-PK-STUB" in body:
+            return match.group(0)
+        count += 1
+        return f"{header}{stub_body}{end_tag}"
+
+    new_content = pattern.sub(_repl, content)
+    if count > 0 and new_content != content:
+        with open(file_path, "w", encoding="utf-8", errors="ignore", newline="") as fh:
+            fh.write(new_content)
+    return count
+
+
+def _pk_read_maybe_b64_json(path: str) -> tuple[dict | None, bool]:
+    """Read a plain JSON or Base64-encoded JSON config file."""
+    if not os.path.isfile(path):
+        return (None, False)
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        if not raw:
+            return (None, False)
+        if raw.startswith("{"):
+            return (json.loads(raw), False)
+        decoded = base64.b64decode(raw).decode("utf-8", errors="ignore")
+        return (json.loads(decoded), True)
+    except Exception:
+        return (None, False)
+
+
+def _pk_write_maybe_b64_json(path: str, data: dict, was_b64: bool) -> bytes:
+    """Write JSON config back in its original plain or Base64 encoding and return written bytes."""
+    json_bytes = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    out_bytes = base64.encodebytes(json_bytes) if was_b64 else json_bytes
+    with open(path, "wb") as fh:
+        fh.write(out_bytes)
+    return out_bytes
+
+
+def _pk_update_local_config_md5(assets_dir: str, local_cfg_bytes: bytes) -> None:
+    """Refresh ``local.config.md5`` so CloudUpdateReceiver imports modified ``local.config``."""
+    if not os.path.isdir(assets_dir):
+        return
+    md5_hex = hashlib.md5(local_cfg_bytes).hexdigest()
+    md5_path = os.path.join(assets_dir, "local.config.md5")
+    with open(md5_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"{md5_hex}  md5_checklist\n")
+
+
+def _pk_clean_fps_json(data: dict) -> bool:
+    """Clear 60Hz/90Hz app throttle lists while preserving LTPO touch-idle VRR configs."""
+    changed = False
+    for grp_key in ("fps_group", "fps_smart_group"):
+        grp = data.get(grp_key)
+        if isinstance(grp, dict):
+            for sub in ("list60", "list90"):
+                if sub in grp and grp[sub] != "":
+                    grp[sub] = ""
+                    changed = True
+
+    for str_key in ("fps_top_video_pkg", "fps_top_video_idle_pkg", "map_fps_group", "display_fps_group"):
+        if str_key in data and isinstance(data[str_key], str) and data[str_key] != "":
+            data[str_key] = ""
+            changed = True
+
+    low_grp = data.get("low_fps_group")
+    if isinstance(low_grp, dict):
+        for k, v in (
+            ("lowFpsSwitch", "false"),
+            ("blacklistAtyName_camera", ""),
+            ("blacklistAtyName_lowfps", ""),
+            ("blacklistAtyName_vr", ""),
+            ("appletsAtyName", ""),
+        ):
+            if k in low_grp and low_grp[k] != v:
+                low_grp[k] = v
+                changed = True
+
+    ia_grp = data.get("input_audio_group")
+    if isinstance(ia_grp, dict):
+        for k, v in (
+            ("inputSwitch", False),
+            ("audioSwitch", False),
+            ("input_list60", ""),
+            ("audio_list60", ""),
+        ):
+            if k in ia_grp and ia_grp[k] != v:
+                ia_grp[k] = v
+                changed = True
+
+    sv_grp = data.get("fps_top_short_video_pkg")
+    if isinstance(sv_grp, dict):
+        for k, v in (("shortVideoSwitch", "false"), ("pkgName", "")):
+            if k in sv_grp and sv_grp[k] != v:
+                sv_grp[k] = v
+                changed = True
+
+    fs_grp = data.get("full_screen_fps_group")
+    if isinstance(fs_grp, dict):
+        for k, v in (("full_screen", ""), ("video_lower_fps", "")):
+            if k in fs_grp and fs_grp[k] != v:
+                fs_grp[k] = v
+                changed = True
+
+    return changed
+
+
+def _handle_disable_cloud_powerkeeper(work_dir, settings=None):
+    """Disable PowerKeeper background Cloud Control sync & HTTP fetches (A15 + A16)."""
+    print("\n[disable_cloud_powerkeeper]")
+    apk_src_dir = os.path.join(work_dir, "PowerKeeper_apk_src")
+    if not os.path.isdir(apk_src_dir):
+        print(f"[ERROR] Không tìm thấy {apk_src_dir}")
+        return
+
+    patched = 0
+    job_smali = _find_smali(apk_src_dir, "CloudUpdateJobService.smali")
+    if job_smali:
+        patched += _pk_stub_method(job_smali, r"scheduleCloudUpdateJob\(Landroid/content/Context;\)V", "void")
+        patched += _pk_stub_method(job_smali, r"scheduleJob\(Landroid/content/Context;J\)Z", "false")
+        patched += _pk_stub_method(job_smali, r"onStartJob\(Landroid/app/job/JobParameters;\)Z", "false")
+    else:
+        print("[WARN] Không tìm thấy CloudUpdateJobService.smali")
+
+    http_smali = _find_smali(apk_src_dir, "HttpUtils.smali")
+    if http_smali:
+        patched += _pk_stub_method(http_smali, r"httpGet\(Ljava/lang/String;Ljava/lang/String;\)Ljava/lang/String;", "null")
+        patched += _pk_stub_method(
+            http_smali,
+            r"httpGet\(\[I\[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;\)Ljava/lang/String;",
+            "null",
+        )
+        patched += _pk_stub_method(http_smali, r"loadFile\(Ljava/lang/String;Ljava/lang/String;\)Z", "false")
+    else:
+        print("[WARN] Không tìm thấy HttpUtils.smali")
+
+    print(f"[OK] disable_cloud_powerkeeper: đã stub {patched} method(s)")
+
+
+def _patch_display_frame_setting_unlock_smart_fps(file_path: str) -> bool:
+    """Lift 60Hz caps for multitask/thermal/short_video/map/input/video_lower in setScreenEffect(II)V."""
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+        content = fh.read()
+
+    marker = "# UnlockSmartFps: lift 60Hz caps"
+    method_pat = re.compile(r"^\.method\s+[^\r\n]*\bsetScreenEffect\(II\)V[ \t]*\r?\n", re.MULTILINE)
+    end_pat = re.compile(r"^\.end method\b", re.MULTILINE)
+    locals_pat = re.compile(r"([ \t]*)\.(locals|registers)\s+(\d+)")
+    anchor = "iget-boolean v0, p0, Lcom/miui/powerkeeper/statemachine/DisplayFrameSetting;->FPS_SWITCH_DEFAULT:Z"
+
+    m = method_pat.search(content)
+    if m is None:
+        print("[WARN] unlock_smart_fps: không tìm thấy setScreenEffect(II)V")
+        return False
+    m_end = end_pat.search(content, m.end())
+    if m_end is None:
+        return False
+
+    body = content[m.end():m_end.start()]
+    if marker in body:
+        print("[OK] unlock_smart_fps: setScreenEffect(II)V đã được patch trước đó")
+        return True
+
+    anchor_idx = body.find(anchor)
+    if anchor_idx < 0:
+        print("[WARN] unlock_smart_fps: không tìm thấy FPS_SWITCH_DEFAULT trong setScreenEffect(II)V")
+        return False
+
+    insert_block = (
+        f"    {marker}\n"
+        "    const/16 v0, 0x5a\n\n"
+        "    if-ge p1, v0, :cond_usf_done\n\n"
+        "    const/16 v0, 0x3c\n\n"
+        "    invoke-virtual {p0}, Lcom/miui/powerkeeper/statemachine/DisplayFrameSetting;->getUserFps()I\n\n"
+        "    move-result v1\n\n"
+        "    if-eq v1, v0, :cond_usf_done\n\n"
+        "    const/16 v0, 0xfb\n\n"
+        "    if-eq p2, v0, :cond_usf_boost\n\n"
+        "    const/16 v0, 0xfd\n\n"
+        "    if-eq p2, v0, :cond_usf_boost\n\n"
+        "    const/16 v0, 0x103\n\n"
+        "    if-eq p2, v0, :cond_usf_boost\n\n"
+        "    const/16 v0, 0x109\n\n"
+        "    if-eq p2, v0, :cond_usf_boost\n\n"
+        "    const/16 v0, 0x10e\n\n"
+        "    if-eq p2, v0, :cond_usf_boost\n\n"
+        "    const/16 v0, 0x10f\n\n"
+        "    if-ne p2, v0, :cond_usf_done\n\n"
+        "    :cond_usf_boost\n"
+        "    invoke-virtual {p0}, Lcom/miui/powerkeeper/statemachine/DisplayFrameSetting;->getMaxFPS()I\n\n"
+        "    move-result p1\n\n"
+        "    const/16 p2, 0xf9\n\n"
+        "    :cond_usf_done\n    "
+    )
+    body = body[:anchor_idx] + insert_block + body[anchor_idx:]
+
+    loc_m = locals_pat.search(body)
+    if loc_m is not None:
+        indent, kind, count = loc_m.group(1), loc_m.group(2), int(loc_m.group(3))
+        min_count = 2 if kind == "locals" else 5
+        if count < min_count:
+            body = body[:loc_m.start()] + f"{indent}.{kind} {min_count}" + body[loc_m.end():]
+
+    new_content = content[:m.end()] + body + content[m_end.start():]
+    with open(file_path, "w", encoding="utf-8", errors="ignore", newline="") as fh:
+        fh.write(new_content)
+    print("[OK] unlock_smart_fps: đã patch setScreenEffect(II)V trong DisplayFrameSetting.smali")
+    return True
+
+
+def _handle_unlock_smart_fps(work_dir, settings=None):
+    """Unlock dynamic 120Hz/144Hz across apps while preserving LTPO idle VRR (A15 + A16)."""
+    print("\n[unlock_smart_fps]")
+    apk_src_dir = os.path.join(work_dir, "PowerKeeper_apk_src")
+    if not os.path.isdir(apk_src_dir):
+        print(f"[ERROR] Không tìm thấy {apk_src_dir}")
+        return
+
+    assets_dir = os.path.join(apk_src_dir, "root", "assets")
+    cleaned_cfgs = 0
+    if os.path.isdir(assets_dir):
+        smartfps_dir = os.path.join(assets_dir, "smartfps")
+        if os.path.isdir(smartfps_dir):
+            for dirpath, _dirnames, filenames in os.walk(smartfps_dir):
+                for fname in filenames:
+                    if fname == "fps_local.config":
+                        fp = os.path.join(dirpath, fname)
+                        data, was_b64 = _pk_read_maybe_b64_json(fp)
+                        if isinstance(data, dict) and _pk_clean_fps_json(data):
+                            _pk_write_maybe_b64_json(fp, data, was_b64)
+                            cleaned_cfgs += 1
+
+        overlay_dir = os.path.join(assets_dir, "overlay")
+        if os.path.isdir(overlay_dir):
+            for dirpath, _dirnames, filenames in os.walk(overlay_dir):
+                for fname in filenames:
+                    if fname == "local.config":
+                        fp = os.path.join(dirpath, fname)
+                        data, was_b64 = _pk_read_maybe_b64_json(fp)
+                        if isinstance(data, dict) and _pk_clean_fps_json(data):
+                            _pk_write_maybe_b64_json(fp, data, was_b64)
+                            cleaned_cfgs += 1
+
+        root_local = os.path.join(assets_dir, "local.config")
+        if os.path.isfile(root_local):
+            data, was_b64 = _pk_read_maybe_b64_json(root_local)
+            if isinstance(data, dict) and _pk_clean_fps_json(data):
+                out_bytes = _pk_write_maybe_b64_json(root_local, data, was_b64)
+                _pk_update_local_config_md5(assets_dir, out_bytes)
+                cleaned_cfgs += 1
+
+    dfs_smali = _find_smali(apk_src_dir, "DisplayFrameSetting.smali")
+    stubbed = 0
+    if dfs_smali:
+        for sig in (
+            r"parseLowFpsAppFromDb\(Ljava/lang/String;Landroid/util/ArraySet;\)V",
+            r"parseMapFpsAppFromDb\(Ljava/lang/String;Landroid/util/ArraySet;\)V",
+            r"parseTopShortVideoAppFromDb\(Ljava/lang/String;Landroid/util/ArraySet;\)V",
+            r"parseTopSmartAppFromDb\(Ljava/lang/String;Landroid/util/ArraySet;\)V",
+            r"parseTopVideoAppFromDb\(Ljava/lang/String;Landroid/util/ArraySet;\)V",
+        ):
+            stubbed += _pk_stub_method(dfs_smali, sig, "void")
+        _patch_display_frame_setting_unlock_smart_fps(dfs_smali)
+    else:
+        print("[WARN] unlock_smart_fps: không tìm thấy DisplayFrameSetting.smali")
+
+    print(f"[OK] unlock_smart_fps: đã dọn {cleaned_cfgs} FPS config(s), stub {stubbed} DB parser(s)")
+
+
+def _handle_anti_kill_powerkeeper(work_dir, settings=None):
+    """Disable aggressive PowerKeeper background/camera/night kills and whitelist messaging apps."""
+    print("\n[anti_kill_powerkeeper]")
+    apk_src_dir = os.path.join(work_dir, "PowerKeeper_apk_src")
+    if not os.path.isdir(apk_src_dir):
+        print(f"[ERROR] Không tìm thấy {apk_src_dir}")
+        return
+
+    patched = 0
+    kill_cam = _find_smali(apk_src_dir, "KillCameraReceiver.smali")
+    if kill_cam:
+        patched += _pk_stub_method(kill_cam, r"onReceive\(Landroid/content/Context;Landroid/content/Intent;\)V", "void")
+
+    force_doze = _find_smali(apk_src_dir, "ForceDozeController.smali")
+    if force_doze:
+        patched += _pk_stub_method(force_doze, r"removeWhiteListAppsIfEnterForceIdle\(\)V", "void")
+        patched += _pk_stub_method(force_doze, r"forceToIdle\(\)V", "void")
+
+    psm = _find_smali(apk_src_dir, "PowerStateMachine.smali")
+    if psm:
+        patched += _pk_stub_method(psm, r"getKillAppEnable\(\)Z", "false")
+        patched += _pk_stub_method(psm, r"getNightKillAppEnable\(\)Z", "false")
+        patched += _pk_stub_method(psm, r"clearAppWhenScreenOffTimeOut\(\)V", "void")
+        patched += _pk_stub_method(psm, r"clearAppWhenScreenOffTimeOutInNight\(\)V", "void")
+        patched += _pk_stub_method(psm, r"clearUnactiveApps\(Landroid/content/Context;\)V", "void")
+
+    pcc = _find_smali(apk_src_dir, "PowerCheckerController.smali")
+    if pcc:
+        patched += _pk_stub_method(pcc, r"autoKillApp\(ILjava/lang/String;\)Z", "false")
+        patched += _pk_stub_method(pcc, r"clearApp\(\)V", "void")
+
+    assets_dir = os.path.join(apk_src_dir, "root", "assets")
+    wl_added_abnormal = 0
+    wl_added_local = 0
+
+    abnormal_path = os.path.join(assets_dir, "abnormal_consume.config")
+    if os.path.isfile(abnormal_path):
+        try:
+            with open(abnormal_path, "r", encoding="utf-8", errors="ignore") as fh:
+                outer = json.load(fh)
+            if isinstance(outer, dict) and isinstance(outer.get("app_list"), str):
+                app_list = json.loads(outer["app_list"])
+                if isinstance(app_list, list):
+                    existing = {item.get("app_name") for item in app_list if isinstance(item, dict)}
+                    for pkg in _PK_WHITELIST_PKGS:
+                        if pkg not in existing:
+                            app_list.append(
+                                {
+                                    "app_name": pkg,
+                                    "policy_list": [
+                                        {"type": 1, "policy": {"action": 0}},
+                                        {"type": 2, "policy": {"action": 0}},
+                                        {"type": 4, "policy": {"action": 0}},
+                                        {"type": 5, "policy": {"action": 0}},
+                                    ],
+                                }
+                            )
+                            wl_added_abnormal += 1
+                    if wl_added_abnormal > 0:
+                        outer["app_list"] = json.dumps(app_list, ensure_ascii=False, separators=(",", ":"))
+                        with open(abnormal_path, "w", encoding="utf-8", newline="\n") as fh:
+                            json.dump(outer, fh, ensure_ascii=False, indent=2)
+                            fh.write("\n")
+        except Exception as exc:
+            print(f"[WARN] anti_kill_powerkeeper: không thể patch abnormal_consume.config: {exc}")
+
+    local_path = os.path.join(assets_dir, "local.config")
+    if os.path.isfile(local_path):
+        data, was_b64 = _pk_read_maybe_b64_json(local_path)
+        if isinstance(data, dict) and isinstance(data.get("app_list"), list):
+            existing = {item.get("app_name") for item in data["app_list"] if isinstance(item, dict)}
+            for pkg in _PK_WHITELIST_PKGS:
+                if pkg not in existing:
+                    data["app_list"].append(
+                        {
+                            "app_name": pkg,
+                            "added": True,
+                            "group_id": 5,
+                            "action_list": [
+                                {"action_key": "set_data_connection", "action_value": True},
+                                {"action_key": "set_location", "action_value": True},
+                                {"action_key": "location_delay_hot", "action_value": "-2"},
+                                {"action_key": "kill_delay_hot", "action_value": "-2"},
+                                {"action_key": "kill_delay", "action_value": "-2"},
+                            ],
+                        }
+                    )
+                    wl_added_local += 1
+            if wl_added_local > 0:
+                out_bytes = _pk_write_maybe_b64_json(local_path, data, was_b64)
+                _pk_update_local_config_md5(assets_dir, out_bytes)
+
+    base_cfg_path = os.path.join(assets_dir, "union_power", "common", "base.config")
+    if os.path.isfile(base_cfg_path):
+        bdata, was_b64 = _pk_read_maybe_b64_json(base_cfg_path)
+        if isinstance(bdata, dict) and isinstance(bdata.get("clear_unactive_music_apps"), dict):
+            if bdata["clear_unactive_music_apps"].get("fucSwitch") != "false":
+                bdata["clear_unactive_music_apps"]["fucSwitch"] = "false"
+                _pk_write_maybe_b64_json(base_cfg_path, bdata, was_b64)
+
+    print(
+        f"[OK] anti_kill_powerkeeper: stub {patched} method(s), "
+        f"whitelist +{wl_added_abnormal} (abnormal_consume) / +{wl_added_local} (local.config)"
+    )
+
+
+def _handle_disable_telemetry_powerkeeper(work_dir, settings=None):
+    """Disable OneTrack/PubSub telemetry, thermal log upload, and A16 DFS/BPF reporting."""
+    print("\n[disable_telemetry_powerkeeper]")
+    apk_src_dir = os.path.join(work_dir, "PowerKeeper_apk_src")
+    if not os.path.isdir(apk_src_dir):
+        print(f"[ERROR] Không tìm thấy {apk_src_dir}")
+        return
+
+    patched = 0
+    privacy_smali = _find_smali(apk_src_dir, "TrackerManager$PrivacyPolicy.smali")
+    if privacy_smali:
+        patched += _pk_stub_method(privacy_smali, r"isAllowTrack\(\)Z", "false")
+        patched += _pk_stub_method(privacy_smali, r"isPubSubDisable\(\)Z", "true")
+
+    uploader_smali = _find_smali(apk_src_dir, "ThermalLogUploader.smali")
+    if uploader_smali:
+        patched += _pk_stub_method(uploader_smali, r"uploadFiles\(\)V", "void")
+        patched += _pk_stub_method(uploader_smali, r"uploadFile\(Ljava/lang/String;Ljava/io/File;\)V", "void")
+
+    greenify_smali = _find_smali(apk_src_dir, "GreenifyService.smali")
+    if greenify_smali:
+        patched += _pk_stub_method(greenify_smali, r"LogDetailsWakeUpData\(Landroid/os/Bundle;\)V", "void")
+        patched += _pk_stub_method(greenify_smali, r"LogWakeupData\(Landroid/os/Bundle;\)V", "void")
+
+    onetrack_smali = _find_smali(apk_src_dir, "PowerOnetrackManager.smali")
+    if onetrack_smali:
+        patched += _pk_stub_method(onetrack_smali, r"onCreate\(\)V", "void")
+
+    # A16-specific telemetry (gracefully skipped on A15)
+    fault_smali = _find_smali(apk_src_dir, "FaultReporter.smali")
+    if fault_smali:
+        patched += _pk_stub_method(fault_smali, r"reportFault\(Lcom/miui/misight/MiEvent;\)V", "void")
+        patched += _pk_stub_method(fault_smali, r"reportFault\(Lcom/miui/powerkeeper/dfs/fault/Fault;\)V", "void")
+        patched += _pk_stub_method(
+            fault_smali, r"upToMiSightAppFault\(Lcom/miui/powerkeeper/dfs/fault/AppFault;\)V", "void"
+        )
+
+    bpf_smali = _find_smali(apk_src_dir, "BpfDataReceiver.smali")
+    if bpf_smali:
+        patched += _pk_stub_method(bpf_smali, r"onReceive\(Landroid/content/Context;Landroid/content/Intent;\)V", "void")
+
+    print(f"[OK] disable_telemetry_powerkeeper: đã stub {patched} method(s)")
+
+
 POWERKEEPER_MOD_KEYS: tuple[str, ...] = (
     "max_fps",
+    "unlock_smart_fps",
     "thermal_manager",
     "fix_notification_powerkeeper",
+    "disable_cloud_powerkeeper",
+    "anti_kill_powerkeeper",
+    "disable_telemetry_powerkeeper",
 )
 
 PROVISION_MOD_KEYS: tuple[str, ...] = (
@@ -4746,6 +5260,7 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "clock_seconds",
     "fix_notification_systemui",
     "max_fps",
+    "unlock_smart_fps",
     "replace_logo_hyperur",
     "screen_never_timeout",
     "google_show_up",
@@ -4754,6 +5269,9 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "my_account_banner",
     "thermal_manager",
     "fix_notification_powerkeeper",
+    "disable_cloud_powerkeeper",
+    "anti_kill_powerkeeper",
+    "disable_telemetry_powerkeeper",
     "google_services_default",
 )
 
@@ -4776,8 +5294,12 @@ _SETTINGS_HANDLERS: dict[str, str] = {
 
 _POWERKEEPER_HANDLERS: dict[str, str] = {
     "max_fps": "_handle_max_fps",
+    "unlock_smart_fps": "_handle_unlock_smart_fps",
     "thermal_manager": "_handle_thermal_manager",
     "fix_notification_powerkeeper": "_handle_fix_notification_powerkeeper",
+    "disable_cloud_powerkeeper": "_handle_disable_cloud_powerkeeper",
+    "anti_kill_powerkeeper": "_handle_anti_kill_powerkeeper",
+    "disable_telemetry_powerkeeper": "_handle_disable_telemetry_powerkeeper",
 }
 
 _PROVISION_HANDLERS: dict[str, str] = {
