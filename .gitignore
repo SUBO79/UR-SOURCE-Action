@@ -4,7 +4,13 @@ build/
 out/
 *.zip
 *.img
+!bin/flash/*.img
 rclone.conf
 token.pickle
 bin/ddevice/*.txt
+bin/App/
+bin/gms/
+bin/fonts/
+bin/media/
+bin/overlay_language/
 .pytest_cache/

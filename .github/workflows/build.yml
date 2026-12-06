@@ -52,6 +52,21 @@ on:
         required: false
         default: true
         type: boolean
+      enable_system_mods:
+        description: 'Apply UR-SOURCE system mods (debloat, GMS, App, fonts, media, lang, q_fix, props)'
+        required: false
+        default: true
+        type: boolean
+      auto_copy_gms:
+        description: 'Install Google Mobile Services (GMS)'
+        required: false
+        default: true
+        type: boolean
+      auto_debloat:
+        description: 'Debloat stock bloatware apps'
+        required: false
+        default: true
+        type: boolean
       upload_gdrive:
         description: 'Upload final ROM ZIP to Google Drive'
         required: false
@@ -99,7 +114,47 @@ jobs:
           sed -i "s/^enable_settings_mods=.*/enable_settings_mods=${{ inputs.enable_settings_mods }}/" config.env
           sed -i "s/^enable_powerkeeper_mods=.*/enable_powerkeeper_mods=${{ inputs.enable_powerkeeper_mods }}/" config.env
           sed -i "s/^enable_provision_mods=.*/enable_provision_mods=${{ inputs.enable_provision_mods }}/" config.env
+          sed -i "s/^enable_system_mods=.*/enable_system_mods=${{ inputs.enable_system_mods }}/" config.env
+          sed -i "s/^auto_copy_gms=.*/auto_copy_gms=${{ inputs.auto_copy_gms }}/" config.env
+          sed -i "s/^auto_debloat=.*/auto_debloat=${{ inputs.auto_debloat }}/" config.env
           cat config.env
+
+      - name: Download Mod Assets from Release (assets-v1)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_URL: ${{ inputs.input_url }}
+        run: |
+          source functions.sh
+          if [[ "$(config_flag enable_system_mods)" != "true" ]]; then
+            info "System mods disabled; skipping Release asset download."
+            exit 0
+          fi
+
+          assets=("extra_configs.zip")
+          [[ "$(config_flag auto_copy_gms)" == "true" ]] && assets+=("gms.zip")
+          [[ "$(config_flag fonts_mod)" == "true" ]] && assets+=("fonts.zip")
+          [[ "$(config_flag auto_copy_media)" == "true" ]] && assets+=("media.zip")
+          [[ "$(config_flag auto_copy_lang)" == "true" ]] && assets+=("overlay_language.zip")
+          if [[ "$(config_flag auto_add_apk)" == "true" ]]; then
+            assets+=("App_common.zip")
+            if echo "$INPUT_URL" | grep -qi "OS2"; then
+              assets+=("App_OS2_15.zip")
+            elif echo "$INPUT_URL" | grep -qi "OS3"; then
+              assets+=("App_OS3_15.zip" "App_OS3_16.zip")
+            else
+              assets+=("App_OS2_15.zip" "App_OS3_15.zip" "App_OS3_16.zip")
+            fi
+          fi
+
+          mkdir -p /tmp/ur_assets bin
+          for asset in "${assets[@]}"; do
+            info "Downloading Release asset: $asset"
+            gh release download assets-v1 -p "$asset" -D /tmp/ur_assets --clobber
+            unzip -q -o "/tmp/ur_assets/$asset" -d bin/
+            rm -f "/tmp/ur_assets/$asset"
+          done
+          rm -rf /tmp/ur_assets
+          df -h
 
       - name: Setup Google Drive Token
         env:
@@ -119,11 +174,11 @@ jobs:
             python3 notify.py start || true
           fi
 
-      - name: Download, Unpack, Disable VBMeta & Repack Super (Pure UR-SOURCE)
+      - name: Download, Unpack, Disable VBMeta, Apply Mods & Repack Super (UR-SOURCE)
         env:
           INPUT_URL: ${{ inputs.input_url }}
         run: |
-          sudo env PATH="$PATH" bash build.sh "$INPUT_URL"
+          sudo env PATH="$PATH" CLEANUP_RELEASE_ASSETS=true bash build.sh "$INPUT_URL"
 
       - name: Package Flashable ZIP & Upload to Google Drive
         env:

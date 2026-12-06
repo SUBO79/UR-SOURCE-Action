@@ -46,11 +46,10 @@ class TestRepoAndShellScripts(unittest.TestCase):
             "bin/fonts",
             "bin/media",
             "bin/overlay_language",
-            "bin/debloat",
             "bin/script2flash",
         ]
         present = [rel for rel in forbidden if (REPO_ROOT / rel).exists()]
-        self.assertEqual(present, [], f"Forbidden legacy/non-APK patch paths still present: {present}")
+        self.assertEqual(present, [], f"Forbidden heavy/legacy paths still present: {present}")
 
         required_assets = [
             "bin/apktool/baksmali.jar",
@@ -65,9 +64,14 @@ class TestRepoAndShellScripts(unittest.TestCase):
             "bin/logo/layout/miui_version_card.xml",
             "bin/settings_hero/assets/ur_hero_bg.mp4",
             "bin/settings_account_banner/assets/fonts/Evolve-Sans-Bold.otf",
+            "bin/debloat/debloat.txt",
+            "bin/Move data-app to priv-app/List.txt",
+            "bin/prop/build.prop",
+            "bin/q_fix/q_fix",
+            "bin/flash/cust.img",
         ]
         missing = [rel for rel in required_assets if not (REPO_ROOT / rel).is_file()]
-        self.assertEqual(missing, [], f"Missing required framework/APK mod assets: {missing}")
+        self.assertEqual(missing, [], f"Missing required mod assets: {missing}")
 
     def test_text_scripts_have_lf_line_endings(self) -> None:
         crlf_files = []
@@ -110,6 +114,7 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("actions/checkout@v5", workflow)
         self.assertIn("easimon/maximize-build-space@master", workflow)
         self.assertIn("openjdk-17-jdk-headless", workflow)
+        self.assertIn("gh release download assets-v1", workflow)
         self.assertIn("--break-system-packages", workflow)
         for line in workflow.splitlines():
             if line.lstrip().startswith("if:"):
@@ -120,11 +125,10 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("telegram_channel_id=-1004429951125", cfg)
         self.assertIn("enable_framework_mods=true", cfg)
         self.assertIn("enable_apk_mods=true", cfg)
+        self.assertIn("enable_system_mods=true", cfg)
 
         upload_sh = (REPO_ROOT / "uploadROM.sh").read_text(encoding="utf-8")
-        self.assertIn('build_type="FullMod"', upload_sh)
-        self.assertIn('build_type="FrameworkMod"', upload_sh)
-        self.assertIn('build_type="ApkMod"', upload_sh)
+        self.assertIn('build_type="Full"', upload_sh)
         self.assertIn('build_type="PureStock"', upload_sh)
         self.assertIn('drive_target_path="${device_code}/"', upload_sh)
         self.assertIn("HyperUR/super.img", upload_sh)

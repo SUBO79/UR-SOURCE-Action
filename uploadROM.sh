@@ -55,14 +55,13 @@ fi
 
 fw_mods_on=$(config_flag enable_framework_mods)
 apk_mods_on=$(config_flag enable_apk_mods)
-if [[ "$fw_mods_on" == "true" && "$apk_mods_on" == "true" ]]; then
-    build_type="FullMod"
-elif [[ "$fw_mods_on" == "true" ]]; then
-    build_type="FrameworkMod"
-elif [[ "$apk_mods_on" == "true" ]]; then
-    build_type="ApkMod"
-else
+sys_mods_on=$(config_flag enable_system_mods)
+if [[ "$fw_mods_on" == "true" && "$apk_mods_on" == "true" && "$sys_mods_on" == "true" ]]; then
+    build_type="Full"
+elif [[ "$fw_mods_on" != "true" && "$apk_mods_on" != "true" && "$sys_mods_on" != "true" ]]; then
     build_type="PureStock"
+else
+    build_type="CustomMod"
 fi
 current_date=$(date +"%d%m%Y")
 

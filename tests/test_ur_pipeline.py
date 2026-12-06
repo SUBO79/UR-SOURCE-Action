@@ -182,7 +182,12 @@ class TestUrPipeline(unittest.TestCase):
             self.assertFalse((proj / "images" / "recovery.img").exists())
             self.assertTrue((proj / "images" / "vbmeta.img").is_file())
             self.assertFalse((proj / "Source").exists())
-            self.assertTrue((proj / "UR_Flashing_Tool_Windows.bat").is_file())
+            self.assertTrue(
+                (proj / "UR_Flashing_Tool_Windows.bat").is_file()
+                or (proj / "UR_Flashing_Tool_Windows.exe").is_file()
+            )
+            self.assertTrue((proj / "images" / "cust.img").is_file())
+            self.assertFalse((proj / "cust.img").exists())
             self.assertTrue((proj / "META-INF").is_dir())
 
     def test_disable_vbmeta_calls_pack_vbmeta_with_valid_signature(self) -> None:
@@ -433,6 +438,118 @@ class TestUrPipeline(unittest.TestCase):
             self.assertFalse(sysui_src.exists())
             self.assertFalse(pk_src.exists())
             self.assertFalse(settings_src.exists())
+
+    def test_system_mods_headless_import_and_config(self) -> None:
+        from scripts.ur_pipeline import load_system_mod_config
+
+        real_import = builtins.__import__
+
+        def blocking_import(name, *args, **kwargs):
+            if name == "tkinter" or name.startswith("tkinter."):
+                raise ModuleNotFoundError("No module named 'tkinter'")
+            return real_import(name, *args, **kwargs)
+
+        builtins.__import__ = blocking_import
+        try:
+            mod = importlib.import_module("src.core.system_mods")
+            importlib.reload(mod)
+            self.assertEqual(len(mod.SYSTEM_MOD_KEYS), 15)
+        finally:
+            builtins.__import__ = real_import
+
+        enabled = load_system_mod_config(repo_root=REPO_ROOT)
+        self.assertEqual(len(enabled), 15)
+        self.assertIn("auto_debloat", enabled)
+        self.assertIn("auto_copy_gms", enabled)
+        self.assertIn("auto_prop", enabled)
+
+    def test_system_mods_end_to_end(self) -> None:
+        from src.core.system_mods import run_system_mods
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            # system/system
+            sys_root = source / "system" / "system"
+            (sys_root / "etc" / "init" / "hw").mkdir(parents=True, exist_ok=True)
+            (sys_root / "etc" / "selinux").mkdir(parents=True, exist_ok=True)
+            (sys_root / "etc" / "init" / "hw" / "init.rc").write_text("# stock init\n", encoding="utf-8")
+            (sys_root / "etc" / "selinux" / "plat_sepolicy.cil").write_text(
+                "(allow priv_app fuse_device (chr_file (read write)))\n", encoding="utf-8"
+            )
+            (sys_root / "etc" / "selinux" / "plat_file_contexts").write_text(
+                "/system/bin/app_process u:object_r:zygote_exec:s0\n", encoding="utf-8"
+            )
+            (sys_root / "build.prop").write_text(
+                "ro.control_privapp_permissions=enforce\n", encoding="utf-8"
+            )
+            (source / "config").mkdir(parents=True, exist_ok=True)
+            (source / "config" / "system_file_contexts").write_text("/ u:object_r:system_file:s0\n", encoding="utf-8")
+
+            # odm, product, vendor, mi_ext
+            (source / "odm" / "etc").mkdir(parents=True, exist_ok=True)
+            (source / "odm" / "etc" / "build.prop").write_text("ro.product.odm.device=fuxi\n", encoding="utf-8")
+
+            (source / "product" / "etc" / "device_features").mkdir(parents=True, exist_ok=True)
+            (source / "product" / "etc" / "build.prop").write_text(
+                "persist.sys.background_blur_supported=false\n", encoding="utf-8"
+            )
+            (source / "product" / "etc" / "device_features" / "fuxi.xml").write_text(
+                '<features>\n    <integer name="defaultFps">60</integer>\n'
+                '    <integer-array name="fpsList">\n        <item>120</item>\n        <item>60</item>\n    </integer-array>\n'
+                '</features>\n',
+                encoding="utf-8",
+            )
+            # pangu NFC
+            (source / "product" / "pangu" / "system" / "etc").mkdir(parents=True, exist_ok=True)
+            (source / "product" / "pangu" / "system" / "etc" / "nfc.conf").write_text("nfc=1\n", encoding="utf-8")
+            # debloat target
+            (source / "product" / "etc" / "permissions").mkdir(parents=True, exist_ok=True)
+            (source / "product" / "etc" / "permissions" / "cn.google.services.xml").write_text("<x/>\n", encoding="utf-8")
+            # vendor & mi_ext
+            (source / "vendor" / "etc" / "selinux").mkdir(parents=True, exist_ok=True)
+            (source / "vendor" / "build.prop").write_text("ro.vendor.test=1\n", encoding="utf-8")
+            (source / "vendor" / "etc" / "selinux" / "vendor_sepolicy.cil").write_text(
+                "(allow priv_app_35_0 tmpfs (file (read)))\n", encoding="utf-8"
+            )
+            (source / "mi_ext" / "etc").mkdir(parents=True, exist_ok=True)
+            (source / "mi_ext" / "etc" / "build.prop").write_text(
+                "ro.miui.support.system.app.uninstall.v2=true\nro.test=1\n", encoding="utf-8"
+            )
+
+            applied = run_system_mods(
+                source,
+                [
+                    "auto_debloat",
+                    "auto_move_data_app",
+                    "auto_copy_q_fix",
+                    "set_1hz",
+                    "real_fps",
+                    "fix_AdvancedTexture",
+                    "fix_nfc",
+                    "fix_security_theme",
+                    "Unlock_MEMC_frc",
+                    "auto_prop",
+                ],
+                cleanup_heavy_bins=False,
+            )
+            self.assertEqual(len(applied), 10)
+            self.assertFalse((source / "product" / "etc" / "permissions" / "cn.google.services.xml").exists())
+            self.assertTrue((sys_root / "bin" / "q_fix").is_file())
+            self.assertIn("fuxi", (sys_root / "etc" / "init" / "hw" / "init.rc").read_text(encoding="utf-8"))
+            self.assertIn("q_fix_exec", (source / "config" / "system_file_contexts").read_text(encoding="utf-8"))
+            xml_out = (source / "product" / "etc" / "device_features" / "fuxi.xml").read_text(encoding="utf-8")
+            self.assertIn('<integer name="defaultFps">120</integer>', xml_out)
+            self.assertIn("<item>1</item>", xml_out)
+            self.assertIn("vendor_sysfs_graphics", (sys_root / "etc" / "selinux" / "plat_sepolicy.cil").read_text(encoding="utf-8"))
+            self.assertIn("vendor_sysfs_graphics", (source / "vendor" / "etc" / "selinux" / "vendor_sepolicy.cil").read_text(encoding="utf-8"))
+            self.assertIn("persist.sys.background_blur_supported=true", (source / "product" / "etc" / "build.prop").read_text(encoding="utf-8"))
+            self.assertTrue((sys_root / "etc" / "nfc.conf").is_file())
+            self.assertFalse((source / "product" / "pangu").exists())
+            self.assertNotIn("ro.miui.support.system.app.uninstall.v2", (source / "mi_ext" / "etc" / "build.prop").read_text(encoding="utf-8"))
+            self.assertIn("ro.vendor.media.video.frc.support=true", (source / "vendor" / "build.prop").read_text(encoding="utf-8"))
+            sys_bp = (sys_root / "build.prop").read_text(encoding="utf-8")
+            self.assertIn("ro.product.ur_device=ur_global", sys_bp)
+            self.assertIn("ro.control_privapp_permissions=log", sys_bp)
 
 
 if __name__ == "__main__":

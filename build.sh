@@ -46,9 +46,15 @@ mkdir -p "$project_dir"
 
 chmod +x "$work_dir/bin/Linux/x86_64/"* 2>/dev/null || true
 
+extra_args=()
+if [[ "${CLEANUP_RELEASE_ASSETS:-false}" == "true" ]]; then
+    extra_args+=(--cleanup-release-assets)
+fi
+
 python3 "$work_dir/scripts/ur_pipeline.py" \
     --rom "$rom_file" \
     --project-dir "$project_dir" \
-    --delete-source-zip
+    --delete-source-zip \
+    "${extra_args[@]}"
 
 info "Pure UR-SOURCE build finished -> $project_dir"
