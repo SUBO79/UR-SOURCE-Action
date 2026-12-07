@@ -2587,19 +2587,20 @@ def _handle_max_fps(work_dir: str, settings) -> None:
     except Exception as exc:
         print(f"\n[ERROR] Lỗi khi copy {FORCE_MAX_FPS_FILENAME} vào {dest_path}: {exc}")
 
-    # === Patch DisplayFrameSetting.setScreenEffect(II)V to short-circuit when ForceMaxFps is on ===
+    # === Patch DisplayFrameSetting setScreenEffect* methods to short-circuit when ForceMaxFps is on ===
     display_setting_file = _find_smali(apk_src_dir, "DisplayFrameSetting.smali")
     if display_setting_file is None:
         print(f"\n[WARN] Không tìm thấy DisplayFrameSetting.smali trong {apk_src_dir} - bỏ qua patch setScreenEffect")
     else:
         _patch_display_frame_setting_set_screen_effect(display_setting_file)
 
-    # === Patch ThermalManager to disable thermal warning dialog while ForceMaxFps is on ===
+    # === Patch ThermalManager (dialog thresholds + getDisplayCtrlCode) while ForceMaxFps is on ===
     thermal_manager_file = _find_smali(apk_src_dir, "ThermalManager.smali")
     if thermal_manager_file is None:
         print(f"\n[WARN] Không tìm thấy ThermalManager.smali trong {apk_src_dir} - bỏ qua patch thermal threshold")
     else:
         _patch_thermal_manager_dialog_threshold(thermal_manager_file)
+        _patch_thermal_manager_display_ctrl_code(thermal_manager_file)
 
     # === Patch DisplayDfpsHandler.onForegroundChanged(...)V to early-return while ForceMaxFps is on ===
     #dfps_handler_file = _find_smali(apk_src_dir, "DisplayDfpsHandler.smali")
@@ -2630,42 +2631,54 @@ def _handle_max_fps_systemui(work_dir: str, settings) -> None:
 
 
 def _patch_display_frame_setting_set_screen_effect(file_path: str) -> bool:
-    """Patch ``setScreenEffect(II)V`` in ``DisplayFrameSetting.smali``.
+    """Patch ``setScreenEffect*`` methods in ``DisplayFrameSetting.smali``.
 
-    Inserts an early-return guard at the top of ``setScreenEffect(II)V``
+    Inserts an early-return guard at the top of each matching method
     (right after ``.locals`` / ``.registers``) whenever
-    ``ForceMaxFps.isForceMaxFps(mContext)`` returns true, skipping both the
-    ``thermal_limit_refresh_rate`` System property update and
-    ``DisplayFeatureManager.setScreenEffect``. Uses only ``v0`` (keeping
-    ``p0``/``p1``/``p2`` untouched).
+    ``ForceMaxFps.isForceMaxFps(mContext)`` returns true:
 
-    Idempotent: skips if ``# force_max_fps_patched_v2`` or
-    ``ForceMaxFps;->isForceMaxFps`` is already present in the method body.
+    - ``setScreenEffect(II)V``
+    - ``setScreenEffect(Ljava/lang/String;II)V``
+    - ``setScreenEffectInternal(IILjava/lang/String;)V``
+
+    Uses ``move-object/from16 v0, p0`` before ``iget-object`` so methods with
+    ``>= 16`` locals (such as ``setScreenEffect(Ljava/lang/String;II)V`` where
+    ``p0`` is ``v16``) assemble cleanly without exceeding 4-bit register limits.
+    Idempotent per method.
     """
     import re as _re
 
-    method_pattern = _re.compile(
-        r"\.method[^\n()]*\bsetScreenEffect\(II\)V\b",
-        _re.MULTILINE,
-    )
     end_method_pattern = _re.compile(r"^\s*\.end\s+method", _re.MULTILINE)
     locals_pattern = _re.compile(r"^([ \t]*)\.(locals|registers)[ \t]+(\d+)", _re.MULTILINE)
 
-    patch_marker = "force_max_fps_patched_v2"
-    insert_block = (
-        "\n"
-        f"    # {patch_marker}\n"
-        "    iget-object v0, p0, Lcom/miui/powerkeeper/statemachine/DisplayFrameSetting;->mContext:Landroid/content/Context;\n"
-        "\n"
-        "    invoke-static {v0}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
-        "\n"
-        "    move-result v0\n"
-        "\n"
-        "    if-eqz v0, :cond_fmf_orig\n"
-        "\n"
-        "    return-void\n"
-        "\n"
-        "    :cond_fmf_orig\n"
+    method_specs = (
+        {
+            "name": "setScreenEffect(II)V",
+            "pattern": _re.compile(r"\.method[^\n()]*\bsetScreenEffect\(II\)V\b", _re.MULTILINE),
+            "marker": "force_max_fps_patched_v2",
+            "label": "cond_fmf_orig",
+            "param_regs": 3,  # p0, p1, p2
+        },
+        {
+            "name": "setScreenEffect(Ljava/lang/String;II)V",
+            "pattern": _re.compile(
+                r"\.method[^\n()]*\bsetScreenEffect\(Ljava/lang/String;II\)V\b",
+                _re.MULTILINE,
+            ),
+            "marker": "force_max_fps_str_patched_v1",
+            "label": "cond_fmf_str_orig",
+            "param_regs": 4,  # p0, p1, p2, p3
+        },
+        {
+            "name": "setScreenEffectInternal(IILjava/lang/String;)V",
+            "pattern": _re.compile(
+                r"\.method[^\n()]*\bsetScreenEffectInternal\(IILjava/lang/String;\)V\b",
+                _re.MULTILINE,
+            ),
+            "marker": "force_max_fps_internal_patched_v1",
+            "label": "cond_fmf_internal_orig",
+            "param_regs": 4,  # p0, p1, p2, p3
+        },
     )
 
     try:
@@ -2675,32 +2688,156 @@ def _patch_display_frame_setting_set_screen_effect(file_path: str) -> bool:
         print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
         return False
 
+    base_name = os.path.basename(file_path)
+    if "mContext:Landroid/content/Context;" not in content:
+        print(f"\n[WARN] Không tìm thấy field mContext trong {base_name} - bỏ qua patch setScreenEffect")
+        return False
+
+    changed = False
+    ok_count = 0
+
+    for spec in method_specs:
+        method_match = spec["pattern"].search(content)
+        if method_match is None:
+            print(f"\n[WARN] Không tìm thấy method {spec['name']} trong {base_name}")
+            continue
+
+        method_start = method_match.end()
+        end_match = end_method_pattern.search(content, method_start)
+        if end_match is None:
+            print(f"\n[WARN] Không tìm thấy .end method sau {spec['name']} trong {base_name}")
+            continue
+
+        method_end = end_match.start()
+        method_body = content[method_start:method_end]
+
+        if spec["marker"] in method_body or "ForceMaxFps;->isForceMaxFps" in method_body:
+            print(f"\n[OK] Bỏ qua {base_name}: {spec['name']} đã được patch trước đó")
+            ok_count += 1
+            continue
+
+        dir_match = locals_pattern.search(method_body)
+        if dir_match is None:
+            print(f"\n[WARN] Không tìm thấy .locals/.registers trong {spec['name']} của {base_name}")
+            continue
+
+        indent, kind, count = dir_match.group(1), dir_match.group(2), int(dir_match.group(3))
+        min_count = 1 if kind == "locals" else (1 + spec["param_regs"])
+        new_dir = f"{indent}.{kind} {max(count, min_count)}"
+        label = spec["label"]
+        insert_block = (
+            "\n"
+            f"    # {spec['marker']}\n"
+            "    move-object/from16 v0, p0\n"
+            "\n"
+            "    iget-object v0, v0, Lcom/miui/powerkeeper/statemachine/DisplayFrameSetting;->mContext:Landroid/content/Context;\n"
+            "\n"
+            "    invoke-static {v0}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+            "\n"
+            "    move-result v0\n"
+            "\n"
+            f"    if-eqz v0, :{label}\n"
+            "\n"
+            "    return-void\n"
+            "\n"
+            f"    :{label}\n"
+        )
+        final_body = (
+            method_body[:dir_match.start()]
+            + new_dir
+            + "\n"
+            + insert_block
+            + method_body[dir_match.end():]
+        )
+
+        content = content[:method_start] + final_body + content[method_end:]
+        changed = True
+        ok_count += 1
+        print(f"\n[OK] Đã patch {spec['name']} trong {base_name}")
+
+    if not changed:
+        return ok_count > 0
+
+    try:
+        with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write(content)
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")
+        return False
+
+
+def _patch_thermal_manager_display_ctrl_code(file_path: str) -> bool:
+    """Patch ``ThermalManager.getDisplayCtrlCode()I`` to return ``0`` when ForceMaxFps is on.
+
+    Prevents thermal control from dropping display refresh rate to 60Hz when the
+    device heats up while ``force_max_fps`` is enabled. Falls through to the
+    original implementation when ``force_max_fps`` is disabled. Idempotent.
+    """
+    import re as _re
+
+    method_pattern = _re.compile(r"\.method[^\n()]*\bgetDisplayCtrlCode\(\)I\b", _re.MULTILINE)
+    end_method_pattern = _re.compile(r"^\s*\.end\s+method", _re.MULTILINE)
+    locals_pattern = _re.compile(r"^([ \t]*)\.(locals|registers)[ \t]+(\d+)", _re.MULTILINE)
+    patch_marker = "force_max_fps_display_ctrl_patched_v1"
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi đọc {file_path}: {exc}")
+        return False
+
+    base_name = os.path.basename(file_path)
+    if "mContext:Landroid/content/Context;" not in content:
+        print(f"\n[WARN] Không tìm thấy field mContext trong {base_name} - bỏ qua patch getDisplayCtrlCode")
+        return False
+
     method_match = method_pattern.search(content)
     if method_match is None:
-        print(f"\n[WARN] Không tìm thấy method setScreenEffect(II)V trong {os.path.basename(file_path)}")
+        print(f"\n[WARN] Không tìm thấy method getDisplayCtrlCode()I trong {base_name}")
         return False
 
     method_start = method_match.end()
     end_match = end_method_pattern.search(content, method_start)
     if end_match is None:
-        print(f"\n[WARN] Không tìm thấy .end method sau setScreenEffect(II)V trong {os.path.basename(file_path)}")
+        print(f"\n[WARN] Không tìm thấy .end method sau getDisplayCtrlCode()I trong {base_name}")
         return False
 
     method_end = end_match.start()
     method_body = content[method_start:method_end]
 
     if patch_marker in method_body or "ForceMaxFps;->isForceMaxFps" in method_body:
-        print(f"\n[OK] Bỏ qua {os.path.basename(file_path)}: setScreenEffect(II)V đã được patch trước đó")
+        print(f"\n[OK] Bỏ qua {base_name}: getDisplayCtrlCode()I đã được patch trước đó")
         return True
 
     dir_match = locals_pattern.search(method_body)
     if dir_match is None:
-        print(f"\n[WARN] Không tìm thấy .locals/.registers trong setScreenEffect(II)V của {os.path.basename(file_path)}")
+        print(f"\n[WARN] Không tìm thấy .locals/.registers trong getDisplayCtrlCode()I của {base_name}")
         return False
 
     indent, kind, count = dir_match.group(1), dir_match.group(2), int(dir_match.group(3))
-    min_count = 1 if kind == "locals" else 4
+    min_count = 1 if kind == "locals" else 2
     new_dir = f"{indent}.{kind} {max(count, min_count)}"
+    insert_block = (
+        "\n"
+        f"    # {patch_marker}\n"
+        "    move-object/from16 v0, p0\n"
+        "\n"
+        "    iget-object v0, v0, Lcom/miui/powerkeeper/feedbackcontrol/ThermalManager;->mContext:Landroid/content/Context;\n"
+        "\n"
+        "    invoke-static {v0}, Lcom/miui/powerkeeper/utils/ForceMaxFps;->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "\n"
+        "    move-result v0\n"
+        "\n"
+        "    if-eqz v0, :cond_fmf_disp_ctrl_orig\n"
+        "\n"
+        "    const/4 v0, 0x0\n"
+        "\n"
+        "    return v0\n"
+        "\n"
+        "    :cond_fmf_disp_ctrl_orig\n"
+    )
     final_body = (
         method_body[:dir_match.start()]
         + new_dir
@@ -2710,11 +2847,10 @@ def _patch_display_frame_setting_set_screen_effect(file_path: str) -> bool:
     )
 
     new_content = content[:method_start] + final_body + content[method_end:]
-
     try:
         with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
             fh.write(new_content)
-        print(f"\n[OK] Đã patch setScreenEffect(II)V trong {os.path.basename(file_path)}")
+        print(f"\n[OK] Đã patch getDisplayCtrlCode()I trong {base_name}")
         return True
     except Exception as exc:
         print(f"\n[ERROR] Lỗi khi ghi {file_path}: {exc}")

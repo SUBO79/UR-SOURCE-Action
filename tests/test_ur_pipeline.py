@@ -725,6 +725,7 @@ class TestUrPipeline(unittest.TestCase):
             "com/miui/powerkeeper/cloudcontrol/CloudUpdateJobService.smali",
             "com/miui/powerkeeper/cloudcontrol/HttpUtils.smali",
             "com/miui/powerkeeper/statemachine/DisplayFrameSetting.smali",
+            "com/miui/powerkeeper/feedbackcontrol/ThermalManager.smali",
             "com/miui/powerkeeper/camera/KillCameraReceiver.smali",
             "com/miui/powerkeeper/statemachine/ForceDozeController.smali",
             "com/miui/powerkeeper/statemachine/PowerStateMachine.smali",
@@ -759,7 +760,8 @@ class TestUrPipeline(unittest.TestCase):
                         copied += 1
                 self.assertGreaterEqual(copied, 10, f"Too few real smali files copied for {ver_name}")
 
-                # Apply max_fps + all 4 new mods + upgraded fix_notification_powerkeeper together
+                # Apply max_fps twice (verify idempotency) + all 4 new mods + upgraded fix_notification_powerkeeper
+                apk_mods._handle_max_fps(str(source), None)
                 apk_mods._handle_max_fps(str(source), None)
                 apk_mods._handle_unlock_smart_fps(str(source), None)
                 apk_mods._handle_fix_notification_powerkeeper(str(source), None)
@@ -767,12 +769,23 @@ class TestUrPipeline(unittest.TestCase):
                 apk_mods._handle_anti_kill_powerkeeper(str(source), None)
                 apk_mods._handle_disable_telemetry_powerkeeper(str(source), None)
 
-                # Verify DisplayFrameSetting has BOTH ForceMaxFps AND UnlockSmartFps patches
+                # Verify DisplayFrameSetting has ALL 3 ForceMaxFps hooks + UnlockSmartFps
                 dfs_txt = (dst_cls / "com/miui/powerkeeper/statemachine/DisplayFrameSetting.smali").read_text(
                     encoding="utf-8"
                 )
-                self.assertIn("ForceMaxFps;->isForceMaxFps", dfs_txt)
+                self.assertEqual(dfs_txt.count("# force_max_fps_patched_v2"), 1)
+                self.assertEqual(dfs_txt.count("# force_max_fps_str_patched_v1"), 1)
+                self.assertEqual(dfs_txt.count("# force_max_fps_internal_patched_v1"), 1)
+                self.assertEqual(dfs_txt.count("ForceMaxFps;->isForceMaxFps"), 3)
                 self.assertIn("# UnlockSmartFps: lift 60Hz caps", dfs_txt)
+
+                # Verify ThermalManager has getDisplayCtrlCode()I + thermal dialog thresholds patched
+                tm_txt = (dst_cls / "com/miui/powerkeeper/feedbackcontrol/ThermalManager.smali").read_text(
+                    encoding="utf-8"
+                )
+                self.assertEqual(tm_txt.count("# force_max_fps_display_ctrl_patched_v1"), 1)
+                self.assertEqual(tm_txt.count("# force_max_fps_thermal_patched_v2"), 1)
+                self.assertEqual(tm_txt.count("# force_max_fps_bench_thermal_patched_v2"), 1)
 
                 # Assemble all patched smali files into a real DEX via smali.jar
                 out_dex = Path(tmp) / f"{ver_name}.dex"
