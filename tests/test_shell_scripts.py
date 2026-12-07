@@ -118,6 +118,9 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("openjdk-17-jdk-headless", workflow)
         self.assertIn("gh release download assets-v1", workflow)
         self.assertIn("--break-system-packages", workflow)
+        self.assertIn('python3 notify.py start "$GITHUB_REPOSITORY" "$INPUT_URL"', workflow)
+        self.assertIn('python3 notify.py "$BUILD_STATUS" "$GITHUB_REPOSITORY" "$INPUT_URL"', workflow)
+        self.assertNotIn("python3 notify.py finish", workflow)
         for line in workflow.splitlines():
             if line.lstrip().startswith("if:"):
                 self.assertNotIn("secrets.", line, f"GitHub Actions disallows secrets in step if: {line}")
