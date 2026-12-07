@@ -220,13 +220,9 @@ DEBLOAT_PARTITIONS = [
 
 DEBLOAT_EXTRA_FILES = [
     "product/etc/permissions/cn.google.services.xml",
-    "product/etc/permissions/com.google.android.gms.xml",
-    "product/etc/permissions/privapp-permissions-google.xml",
     "product/etc/permissions/privapp-permissions-microsoft.xml",
     "product/etc/permissions/privapp-permissions-facebook.xml",
-    "product/etc/sysconfig/Google-Config-v2.xml",
     "product/etc/sysconfig/pixel.xml",
-    "system_ext/etc/permissions/privapp-permissions-google.xml",
     "mi_ext/etc/permissions/cn.google.services.xml",
 ]
 

@@ -638,6 +638,8 @@
     .catchall {:try_start_3d .. :try_end_a5} :catchall_a6
 
     :cond_a5
+    invoke-static {v5, v2}, Lcom/ur/manager/UrFrameworkBridge;->releaseProvider(Ljava/lang/Object;Ljava/lang/Object;)V
+
     return-object p1
 
     :catchall_a6

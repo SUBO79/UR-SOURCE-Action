@@ -537,9 +537,15 @@ class TestUrPipeline(unittest.TestCase):
             # pangu NFC
             (source / "product" / "pangu" / "system" / "etc").mkdir(parents=True, exist_ok=True)
             (source / "product" / "pangu" / "system" / "etc" / "nfc.conf").write_text("nfc=1\n", encoding="utf-8")
-            # debloat target
+            # debloat target (cn.google.services.xml removed; stock GMS privapp XMLs preserved)
             (source / "product" / "etc" / "permissions").mkdir(parents=True, exist_ok=True)
             (source / "product" / "etc" / "permissions" / "cn.google.services.xml").write_text("<x/>\n", encoding="utf-8")
+            (source / "product" / "etc" / "permissions" / "privapp-permissions-google.xml").write_text("<x/>\n", encoding="utf-8")
+            (source / "product" / "etc" / "permissions" / "com.google.android.gms.xml").write_text("<x/>\n", encoding="utf-8")
+            (source / "product" / "etc" / "sysconfig").mkdir(parents=True, exist_ok=True)
+            (source / "product" / "etc" / "sysconfig" / "Google-Config-v2.xml").write_text("<x/>\n", encoding="utf-8")
+            (source / "system_ext" / "etc" / "permissions").mkdir(parents=True, exist_ok=True)
+            (source / "system_ext" / "etc" / "permissions" / "privapp-permissions-google.xml").write_text("<x/>\n", encoding="utf-8")
             # vendor & mi_ext
             (source / "vendor" / "etc" / "selinux").mkdir(parents=True, exist_ok=True)
             (source / "vendor" / "build.prop").write_text("ro.vendor.test=1\n", encoding="utf-8")
@@ -569,6 +575,10 @@ class TestUrPipeline(unittest.TestCase):
             )
             self.assertEqual(len(applied), 10)
             self.assertFalse((source / "product" / "etc" / "permissions" / "cn.google.services.xml").exists())
+            self.assertTrue((source / "product" / "etc" / "permissions" / "privapp-permissions-google.xml").is_file())
+            self.assertTrue((source / "product" / "etc" / "permissions" / "com.google.android.gms.xml").is_file())
+            self.assertTrue((source / "product" / "etc" / "sysconfig" / "Google-Config-v2.xml").is_file())
+            self.assertTrue((source / "system_ext" / "etc" / "permissions" / "privapp-permissions-google.xml").is_file())
             self.assertTrue((sys_root / "bin" / "q_fix").is_file())
             self.assertIn("fuxi", (sys_root / "etc" / "init" / "hw" / "init.rc").read_text(encoding="utf-8"))
             self.assertIn("q_fix_exec", (source / "config" / "system_file_contexts").read_text(encoding="utf-8"))
@@ -976,6 +986,51 @@ class TestUrPipeline(unittest.TestCase):
                 "HyperUR_AURORA_OS3.0.308.0.WNACNXM_16_06122026.zip",
             )
             self.assertEqual(deleted_ids, ["1", "2"])
+
+    def test_build_prop_no_modem_drain_and_ur_bridge_smali_valid(self) -> None:
+        bp_text = (REPO_ROOT / "bin" / "prop" / "build.prop").read_text(encoding="utf-8")
+        for forbidden in (
+            "ro.ril.disable.power.collapse=1",
+            "dalvik.vm.heapsize=256m",
+            "ro.sys.fw.bg_apps_limit=",
+            "debug.hwui.render_dirty_regions=false",
+            "ro.ril.hsxpa=",
+            "ro.ril.gprsclass=",
+            "ro.config.hw_fast_dormancy=",
+        ):
+            self.assertNotIn(forbidden, bp_text, f"Harmful/obsolete prop still present: {forbidden}")
+        for required in (
+            "ro.product.ur_device=ur_global",
+            "ro.miui.has_gmscore=1",
+            "persist.traced.enable=0",
+            "persist.sys.fuse.passthrough.enable=true",
+            "ro.miui.support_miui_ime_bottom=1",
+        ):
+            self.assertIn(required, bp_text, f"Missing expected prop: {required}")
+
+        bridge_smali = (
+            REPO_ROOT / "bin" / "wukong_toolbox" / "framework" / "com" / "ur" / "manager" / "UrFrameworkBridge.smali"
+        )
+        bridge_text = bridge_smali.read_text(encoding="utf-8")
+        self.assertIn(
+            ":cond_a5\n    invoke-static {v5, v2}, Lcom/ur/manager/UrFrameworkBridge;->releaseProvider(Ljava/lang/Object;Ljava/lang/Object;)V\n\n    return-object p1",
+            bridge_text,
+        )
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dex = Path(tmp) / "bridge.dex"
+            proc = subprocess.run(
+                ["java", "-jar", str(smali_jar), "a", str(bridge_smali), "-o", str(out_dex)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"smali.jar failed on UrFrameworkBridge.smali:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
+            )
+            self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
 
 
 if __name__ == "__main__":
