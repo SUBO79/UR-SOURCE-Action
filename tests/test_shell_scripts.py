@@ -123,7 +123,7 @@ class TestRepoAndShellScripts(unittest.TestCase):
                 self.assertNotIn("secrets.", line, f"GitHub Actions disallows secrets in step if: {line}")
 
         cfg = (REPO_ROOT / "config.env").read_text(encoding="utf-8")
-        self.assertIn("gdrive_folder_id=1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI", cfg)
+        self.assertIn("gdrive_folder_id=1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq", cfg)
         self.assertIn("telegram_channel_id=-1004429951125", cfg)
         self.assertIn("enable_framework_mods=true", cfg)
         self.assertIn("enable_apk_mods=true", cfg)

@@ -15,7 +15,7 @@ GitHub Actions pipeline for unpacking, applying **UR-SOURCE framework mods**, an
    - Runs all 15 UR-SOURCE post-APK mods (`auto_debloat`, `auto_move_data_app`, `auto_copy_gms`, `auto_copy_lang`, `auto_copy_q_fix`, `auto_add_apk`, `auto_copy_media`, `fonts_mod`, `set_1hz`, `real_fps`, `fix_AdvancedTexture`, `fix_nfc`, `fix_security_theme`, `Unlock_MEMC_frc`, `auto_prop`) and reclaims Release asset disk space before repacking partitions.
 8. **Repack logical partitions** (`fspatch` + `contextpatch` + `mkfs.erofs` / `make_ext4fs` / `mkfs.f2fs`) with a per-partition summary and eager cleanup of `Source/<part>/`.
 9. **Repack `super.img`** (`getsuper` + `DEVICE_SUPER_SIZE_OVERRIDES` + `lpmake` Virtual-AB sparse -> `build/rom/HyperUR/super.img`).
-10. **Stage flashable ROM** (remove `images/recovery.img`, copy `bin/flash/*`, remove `Source/`) and ZIP + upload to Google Drive (`1IqrHxFh2b9WIVmUz2bMjHw_lfS0xBIlI/<device_code>/`).
+10. **Stage flashable ROM** (remove `images/recovery.img`, copy `bin/flash/*`, remove `Source/`) and ZIP + upload to Google Drive (`1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq/<device_code>/<OS>/`).
 
 ## Running Locally / Tests
 ```bash
