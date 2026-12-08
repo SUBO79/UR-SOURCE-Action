@@ -72,6 +72,66 @@ on:
         required: false
         default: true
         type: boolean
+  workflow_call:
+    inputs:
+      input_url:
+        description: 'ROM download URL (Xiaomi official / SourceForge)'
+        required: true
+        type: string
+      builder_name:
+        description: 'Builder display name (optional)'
+        required: false
+        default: 'GitHub Actions'
+        type: string
+      builder_id:
+        description: 'Builder ID (optional)'
+        required: false
+        default: ''
+        type: string
+      enable_framework_mods:
+        required: false
+        default: true
+        type: boolean
+      wukong_toolbox:
+        required: false
+        default: true
+        type: boolean
+      enable_apk_mods:
+        required: false
+        default: true
+        type: boolean
+      enable_systemui_mods:
+        required: false
+        default: true
+        type: boolean
+      enable_settings_mods:
+        required: false
+        default: true
+        type: boolean
+      enable_powerkeeper_mods:
+        required: false
+        default: true
+        type: boolean
+      enable_provision_mods:
+        required: false
+        default: true
+        type: boolean
+      enable_system_mods:
+        required: false
+        default: true
+        type: boolean
+      auto_copy_gms:
+        required: false
+        default: true
+        type: boolean
+      auto_debloat:
+        required: false
+        default: true
+        type: boolean
+      upload_gdrive:
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   build:

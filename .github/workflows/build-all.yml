@@ -1,0 +1,156 @@
+name: Build All HyperUR ROMs
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if ROM version already built'
+        required: false
+        default: false
+        type: boolean
+      devices:
+        description: 'Optional comma/space-separated codenames subset (blank = all device.txt)'
+        required: false
+        default: ''
+        type: string
+      limit:
+        description: 'Optional max devices to build in this run (blank/0 = all pending)'
+        required: false
+        default: ''
+        type: string
+      builder_name:
+        description: 'Builder display name'
+        required: false
+        default: 'GitHub Actions Batch'
+        type: string
+      builder_id:
+        description: 'Builder ID (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  prepare:
+    name: Resolve device.txt ROM Updates
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      count: ${{ steps.resolve.outputs.count }}
+      total_pending: ${{ steps.resolve.outputs.total_pending }}
+      up_to_date_count: ${{ steps.resolve.outputs.up_to_date_count }}
+      error_count: ${{ steps.resolve.outputs.error_count }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Download Previous Build State (if exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download build-state -p build_all_state.json -D . --clobber || echo '{}' > build_all_state.json
+
+      - name: Resolve Latest ROM URLs from HyperOS.fans
+        id: resolve
+        env:
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_DEVICES: ${{ inputs.devices }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+        run: |
+          args=(--device-file device.txt --state-file build_all_state.json)
+          if [[ "$INPUT_FORCE" == "true" ]]; then
+            args+=(--force)
+          fi
+          if [[ -n "${INPUT_DEVICES:-}" ]]; then
+            args+=(--devices "$INPUT_DEVICES")
+          fi
+          if [[ "${INPUT_LIMIT:-}" =~ ^[0-9]+$ && "$INPUT_LIMIT" -gt 0 ]]; then
+            args+=(--limit "$INPUT_LIMIT")
+          fi
+          python3 scripts/resolve_devices.py "${args[@]}"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Build All Queue Summary"
+            echo "- Queued in this run: **${{ steps.resolve.outputs.count }}** (total pending: ${{ steps.resolve.outputs.total_pending }})"
+            echo "- Already up-to-date (skipped): **${{ steps.resolve.outputs.up_to_date_count }}**"
+            echo "- Lookup errors: **${{ steps.resolve.outputs.error_count }}**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.device.model }} (${{ matrix.device.version }})
+    needs: prepare
+    if: needs.prepare.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        device: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    uses: ./.github/workflows/build.yml
+    with:
+      input_url: ${{ matrix.device.url }}
+      builder_name: ${{ inputs.builder_name }}
+      builder_id: ${{ inputs.builder_id }}
+      enable_framework_mods: true
+      wukong_toolbox: true
+      enable_apk_mods: true
+      enable_systemui_mods: true
+      enable_settings_mods: true
+      enable_powerkeeper_mods: true
+      enable_provision_mods: true
+      enable_system_mods: true
+      auto_copy_gms: true
+      auto_debloat: true
+      upload_gdrive: true
+    secrets: inherit
+
+  save-state:
+    name: Save Completed Build Versions
+    needs: [prepare, build]
+    if: always() && needs.prepare.outputs.count != '0'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Download Previous Build State
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download build-state -p build_all_state.json -D . --clobber || echo '{}' > build_all_state.json
+
+      - name: Collect Job Conclusions & Update State
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_JSON: ${{ needs.prepare.outputs.matrix }}
+        run: |
+          printf '%s' "$MATRIX_JSON" > matrix.json
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --jq '.jobs[]' | jq -s '.' > jobs.json
+          python3 scripts/resolve_devices.py \
+            --record-state \
+            --state-file build_all_state.json \
+            --matrix-file matrix.json \
+            --jobs-file jobs.json
+
+      - name: Upload Updated State to Release build-state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view build-state >/dev/null 2>&1; then
+            gh release create build-state --prerelease --title "Build All State" --notes "Auto-tracked ROM versions built by build-all.yml"
+          fi
+          gh release upload build-state build_all_state.json --clobber
+
+      - name: Write Final Summary
+        run: |
+          {
+            echo "### Build All Results"
+            echo "- Succeeded: **${{ steps.record.outputs.succeeded_count }}**"
+            echo "- Failed: **${{ steps.record.outputs.failed_count }}**"
+            echo "- Cancelled: **${{ steps.record.outputs.cancelled_count }}**"
+          } >> "$GITHUB_STEP_SUMMARY"

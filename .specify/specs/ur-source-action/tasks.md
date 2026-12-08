@@ -9,3 +9,4 @@
 - [x] T7: Add Stage 4.6 UR-SOURCE APK mods (`src/core/apk_mods.py` for MiuiSystemUI, Settings, PowerKeeper, Provision + `bin/{apktool/APKEditor.jar,redivision,maxfps,themal,logo,settings_hero,settings_account_banner}`) with per-APK CI toggles and unit tests
 - [x] T8: Add Stage 4.7 UR-SOURCE system mods (`src/core/system_mods.py` + `gh release download assets-v1` in `build.yml` + static `bin/{debloat,Move data-app to priv-app,prop,q_fix}`) and end-to-end unit tests
 - [x] T9: Add Joyose.apk `max_fps` mod (Cách 1 — `ForceMaxFps` guard on `MiDFUtils` `/data/system/mcd/df`, `GameDFIMonitor` `/data/system/mcd/dfi`, `MtkTargetFps` `fstb_fps_list`, and `DisplayRefreshRateUtil` `OVERRIDE_GAME_FRESHRATE`) with A15 & A16 `smali.jar` DEX tests
+- [x] T10: Add cloud batch-build workflow (`.github/workflows/build-all.yml`, `workflow_call` on `build.yml`, `device.txt`, `scripts/resolve_devices.py`, state tracking via release `build-state`, and unit tests)
