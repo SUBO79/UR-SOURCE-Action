@@ -364,6 +364,7 @@ class TestUrPipeline(unittest.TestCase):
             self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 5)
             self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 6)
             self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 7)
+            self.assertEqual(len(mod.JOYOSE_MOD_KEYS), 1)
             self.assertEqual(len(mod.PROVISION_MOD_KEYS), 1)
         finally:
             builtins.__import__ = real_import
@@ -372,6 +373,7 @@ class TestUrPipeline(unittest.TestCase):
         self.assertEqual(len(cfg["systemui"]), 5)
         self.assertEqual(len(cfg["settings"]), 6)
         self.assertEqual(len(cfg["powerkeeper"]), 7)
+        self.assertEqual(cfg["joyose"], ["max_fps"])
         self.assertEqual(len(cfg["provision"]), 1)
 
     def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
@@ -1044,6 +1046,200 @@ class TestUrPipeline(unittest.TestCase):
                 f"smali.jar failed on UrFrameworkBridge.smali:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
             )
             self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
+
+    def test_joyose_max_fps_patch_and_real_a15_a16_smali_compile(self) -> None:
+        import shutil
+        from src.core import apk_mods
+
+        # 1. Context parameter register parser edge cases
+        self.assertEqual(
+            apk_mods._find_context_param_reg(
+                ".method public static synthetic a(Ljava/lang/String;ILandroid/content/Context;)V"
+            ),
+            "p2",
+        )
+        self.assertEqual(
+            apk_mods._find_context_param_reg(
+                ".method private static j(Landroid/content/Context;Ljava/lang/String;I)V"
+            ),
+            "p0",
+        )
+        self.assertEqual(
+            apk_mods._find_context_param_reg(
+                ".method public i(Landroid/content/Context;Ljava/lang/String;I)V"
+            ),
+            "p1",
+        )
+        self.assertEqual(
+            apk_mods._find_context_param_reg(
+                ".method private static wide(J[Ljava/lang/String;Landroid/content/Context;)V"
+            ),
+            "p3",
+        )
+
+        # 2. _find_joyose_apk partition discovery & graceful skip when absent
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            source.mkdir(parents=True, exist_ok=True)
+            self.assertIsNone(apk_mods._find_joyose_apk(str(source)))
+            # Absent Joyose.apk -> run_apk_mods skips cleanly without raising
+            applied = apk_mods.run_apk_mods(source, {"joyose": ["max_fps"]})
+            self.assertEqual(applied, {})
+
+            apk_file = source / "product" / "app" / "Joyose" / "Joyose.apk"
+            apk_file.parent.mkdir(parents=True, exist_ok=True)
+            apk_file.write_bytes(b"PK\x03\x04")
+            self.assertEqual(apk_mods._find_joyose_apk(str(source)), str(apk_file))
+
+        # 3. Synthetic Joyose tree + idempotency
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            j_src = source / "Joyose_apk_src"
+            cls_dir = j_src / "smali" / "classes" / "com" / "xiaomi" / "joyose" / "utils"
+            cls_dir.mkdir(parents=True, exist_ok=True)
+
+            (cls_dir / "w.smali").write_text(
+                ".class public abstract Lcom/xiaomi/joyose/utils/w;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method public static f(Landroid/content/Context;Ljava/lang/String;FI)V\n"
+                "    .locals 6\n"
+                "    const-string v0, \"SmartPhoneTag_MiDFUtils\"\n"
+                "    const-string v1, \"/data/system/mcd/df\"\n"
+                "    return-void\n"
+                ".end method\n"
+                ".method public static g(Landroid/content/Context;Ljava/lang/String;II)V\n"
+                "    .locals 6\n"
+                "    const-string v0, \"/data/system/mcd/df\"\n"
+                "    return-void\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+            (cls_dir / "h.smali").write_text(
+                ".class public Ls0/h;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method public i(Landroid/content/Context;Ljava/lang/String;I)V\n"
+                "    .locals 4\n"
+                "    const-string p1, \"/data/system/mcd/dfi\"\n"
+                "    return-void\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+            (cls_dir / "q.smali").write_text(
+                ".class public abstract Lcom/xiaomi/joyose/utils/q;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method static constructor <clinit>()V\n"
+                "    .locals 1\n"
+                "    const-string v0, \"sys/kernel/fpsgo/fstb/fstb_fps_list\"\n"
+                "    return-void\n"
+                ".end method\n"
+                ".method public static g(Landroid/content/Context;Ljava/lang/String;II)V\n"
+                "    .locals 1\n"
+                "    return-void\n"
+                ".end method\n"
+                ".method public static h(Landroid/content/Context;Ljava/lang/String;II)V\n"
+                "    .locals 0\n"
+                "    return-void\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+            (cls_dir / "k.smali").write_text(
+                ".class public abstract Lcom/xiaomi/joyose/utils/k;\n"
+                ".super Ljava/lang/Object;\n"
+                ".method public static synthetic a(Ljava/lang/String;ILandroid/content/Context;)V\n"
+                "    .locals 2\n"
+                "    const-string v0, \"com.xiaomi.joyose.OVERRIDE_GAME_FRESHRATE\"\n"
+                "    return-void\n"
+                ".end method\n",
+                encoding="utf-8",
+            )
+
+            apk_mods._handle_max_fps_joyose(str(source), None)
+            first_pass = {f.name: f.read_text(encoding="utf-8") for f in cls_dir.glob("*.smali")}
+            # Second run must be a complete no-op (idempotent)
+            apk_mods._handle_max_fps_joyose(str(source), None)
+            second_pass = {f.name: f.read_text(encoding="utf-8") for f in cls_dir.glob("*.smali")}
+            self.assertEqual(first_pass, second_pass)
+
+            self.assertIn("Lcom/xiaomi/joyose/utils/ForceMaxFps;", first_pass["ForceMaxFps.smali"])
+            self.assertEqual(first_pass["w.smali"].count("# ur_joyose_max_fps"), 2)
+            self.assertIn("move-object/from16 p1, v0", first_pass["w.smali"])
+            self.assertEqual(first_pass["h.smali"].count("# ur_joyose_max_fps"), 1)
+            self.assertIn("move-object/from16 p2, v0", first_pass["h.smali"])
+            self.assertEqual(first_pass["q.smali"].count("# ur_joyose_max_fps"), 2)
+            self.assertIn(".locals 1", first_pass["q.smali"].split(".method public static h(")[1])
+            self.assertEqual(first_pass["k.smali"].count("# ur_joyose_max_fps"), 1)
+            self.assertIn("move-object/from16 v0, p2", first_pass["k.smali"])
+
+        # 4. Real A15 & A16 Joyose smali verification + smali.jar DEX compilation
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        if not (shutil.which("java") and smali_jar.is_file()):
+            return
+
+        real_sets = (
+            (
+                "Joyose_A15_apk_src",
+                (
+                    "com/xiaomi/joyose/utils/u.smali",
+                    "q0/h.smali",
+                    "com/xiaomi/joyose/utils/o.smali",
+                    "com/xiaomi/joyose/utils/i.smali",
+                ),
+            ),
+            (
+                "Joyose_A16_apk_src",
+                (
+                    "com/xiaomi/joyose/utils/w.smali",
+                    "s0/h.smali",
+                    "com/xiaomi/joyose/utils/q.smali",
+                    "com/xiaomi/joyose/utils/k.smali",
+                ),
+            ),
+        )
+
+        for ver_name, rel_files in real_sets:
+            real_root = REPO_ROOT.parent / ver_name
+            if not real_root.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "Source"
+                j_src = source / "Joyose_apk_src"
+                dst_cls = j_src / "smali" / "classes"
+                for rel in rel_files:
+                    src_f = real_root / "smali" / "classes" / rel
+                    self.assertTrue(src_f.is_file(), f"Missing real Joyose file: {src_f}")
+                    dst_f = dst_cls / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+
+                apk_mods._handle_max_fps_joyose(str(source), None)
+                # Verify every target got patched on first run and stays untouched on second run
+                self.assertEqual(apk_mods._patch_joyose_midf_utils(str(j_src)), 0)
+                self.assertEqual(apk_mods._patch_joyose_dfi_monitor(str(j_src)), 0)
+                self.assertEqual(apk_mods._patch_joyose_mtk_target_fps(str(j_src)), 0)
+                self.assertEqual(apk_mods._patch_joyose_override_game_freshrate(str(j_src)), 0)
+
+                midf_text = (dst_cls / rel_files[0]).read_text(encoding="utf-8")
+                dfi_text = (dst_cls / rel_files[1]).read_text(encoding="utf-8")
+                mtk_text = (dst_cls / rel_files[2]).read_text(encoding="utf-8")
+                ovr_text = (dst_cls / rel_files[3]).read_text(encoding="utf-8")
+                self.assertEqual(midf_text.count("# ur_joyose_max_fps"), 2, ver_name)
+                self.assertEqual(dfi_text.count("# ur_joyose_max_fps"), 1, ver_name)
+                self.assertEqual(mtk_text.count("# ur_joyose_max_fps"), 2, ver_name)
+                self.assertEqual(ovr_text.count("# ur_joyose_max_fps"), 1, ver_name)
+
+                # Assemble all patched Joyose classes + ForceMaxFps into DEX with smali.jar
+                out_dex = Path(tmp) / f"{ver_name}_patched.dex"
+                proc = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(dst_cls), "-o", str(out_dex)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"smali.jar failed on {ver_name}:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
+                )
+                self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, ver_name)
 
 
 if __name__ == "__main__":

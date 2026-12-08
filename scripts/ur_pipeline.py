@@ -1076,10 +1076,13 @@ def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
     """Parse ``config.env`` and return enabled APK mods grouped by APK."""
     flags = _parse_config_env(repo_root)
     if flags.get("enable_apk_mods", "false") != "true":
-        return {"systemui": [], "settings": [], "powerkeeper": [], "provision": []}
+        return {"systemui": [], "settings": [], "powerkeeper": [], "joyose": [], "provision": []}
 
-    def _pick(group_flag: str, keys: tuple[str, ...]) -> list[str]:
-        if flags.get(group_flag, "false") != "true":
+    def _pick(group_flag: str, keys: tuple[str, ...], fallback_flag: str | None = None) -> list[str]:
+        val = flags.get(group_flag)
+        if val is None and fallback_flag is not None:
+            val = flags.get(fallback_flag, "false")
+        if val != "true":
             return []
         return [k for k in keys if flags.get(k, "false") == "true"]
 
@@ -1087,6 +1090,7 @@ def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
         "systemui": _pick("enable_systemui_mods", apk_mods.SYSTEMUI_MOD_KEYS),
         "settings": _pick("enable_settings_mods", apk_mods.SETTINGS_MOD_KEYS),
         "powerkeeper": _pick("enable_powerkeeper_mods", apk_mods.POWERKEEPER_MOD_KEYS),
+        "joyose": _pick("enable_joyose_mods", apk_mods.JOYOSE_MOD_KEYS, fallback_flag="enable_powerkeeper_mods"),
         "provision": _pick("enable_provision_mods", apk_mods.PROVISION_MOD_KEYS),
     }
 

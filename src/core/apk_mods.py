@@ -5413,6 +5413,10 @@ POWERKEEPER_MOD_KEYS: tuple[str, ...] = (
     "disable_telemetry_powerkeeper",
 )
 
+JOYOSE_MOD_KEYS: tuple[str, ...] = (
+    "max_fps",
+)
+
 PROVISION_MOD_KEYS: tuple[str, ...] = (
     "google_services_default",
 )
@@ -5465,9 +5469,563 @@ _POWERKEEPER_HANDLERS: dict[str, str] = {
     "disable_telemetry_powerkeeper": "_handle_disable_telemetry_powerkeeper",
 }
 
+_JOYOSE_HANDLERS: dict[str, str] = {
+    "max_fps": "_handle_max_fps_joyose",
+}
+
 _PROVISION_HANDLERS: dict[str, str] = {
     "google_services_default": "_handle_google_services_default",
 }
+
+
+# ---------------------------------------------------------------------------
+# Joyose.apk export / decompile / Cách 1 ForceMaxFps patch / recompile / restore
+# ---------------------------------------------------------------------------
+
+_JOYOSE_FORCE_MAX_FPS_DESC = "Lcom/xiaomi/joyose/utils/ForceMaxFps;"
+_JOYOSE_PATCH_MARKER = "# ur_joyose_max_fps"
+
+
+def _find_joyose_apk(project_dir: str) -> str | None:
+    """Locate ``Joyose.apk`` across standard HyperOS/MIUI unpacked partitions."""
+    partition_roots = []
+    for part in ("system_ext", "product", "system", "mi_ext"):
+        for root in (
+            os.path.join(project_dir, part, part),
+            os.path.join(project_dir, part),
+        ):
+            if os.path.isdir(root) and root not in partition_roots:
+                partition_roots.append(root)
+
+    for root in partition_roots:
+        apk_candidates = sorted(glob.glob(os.path.join(root, "**", "Joyose.apk"), recursive=True))
+        if apk_candidates:
+            return apk_candidates[0]
+    return None
+
+
+def export_and_decompile_joyose(project_dir: str, work_dir: str = None) -> bool:
+    """Export Joyose.apk from unpacked partitions and decompile it via APKEditor.jar."""
+    JOYOSE_APK_NAME = "Joyose.apk"
+    JOYOSE_APK_SRC_DIR_NAME = "Joyose_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir)
+
+    print("\n[INFO] Đang export + decompile Joyose.apk...")
+
+    dest_dir = work_dir or project_dir
+    src_apk = _find_joyose_apk(project_dir)
+    if src_apk is None:
+        print(f"\n[WARN] Không tìm thấy {JOYOSE_APK_NAME} trong system_ext/product/system/mi_ext")
+        return False
+
+    dest_apk = os.path.join(dest_dir, JOYOSE_APK_NAME)
+    dest_apk_src = os.path.join(dest_dir, JOYOSE_APK_SRC_DIR_NAME)
+    apk_editor_src = os.path.join(cwd_path, "bin", "apktool", APK_EDITOR_JAR_NAME)
+    apk_editor_dst = os.path.join(dest_dir, APK_EDITOR_JAR_NAME)
+
+    print(f"\n[OK] Tìm thấy {JOYOSE_APK_NAME}: {src_apk}")
+
+    try:
+        if os.path.exists(dest_apk):
+            os.remove(dest_apk)
+        shutil.copy2(src_apk, dest_apk)
+        print(f"\n[OK] Đã xuất {JOYOSE_APK_NAME} -> {dest_apk}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi xuất {JOYOSE_APK_NAME}: {exc}")
+        return False
+
+    if not os.path.isfile(apk_editor_src):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_src}")
+        return False
+
+    try:
+        if os.path.exists(apk_editor_dst):
+            os.remove(apk_editor_dst)
+        shutil.copy2(apk_editor_src, apk_editor_dst)
+        print(f"\n[OK] Đã copy {APK_EDITOR_JAR_NAME} -> {apk_editor_dst}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {APK_EDITOR_JAR_NAME}: {exc}")
+        return False
+
+    try:
+        if os.path.exists(dest_apk_src):
+            shutil.rmtree(dest_apk_src)
+
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_dst,
+            "d",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            dest_apk,
+            "-o",
+            dest_apk_src,
+        ]
+        print(f"\n[OK] Đang decompile {JOYOSE_APK_NAME} -> {dest_apk_src} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=dest_dir)
+
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"\n[ERROR] Lỗi khi decompile {JOYOSE_APK_NAME}: {err}")
+            else:
+                print(f"\n[ERROR] Lỗi khi decompile {JOYOSE_APK_NAME} (exit code {result.returncode})")
+            return False
+
+        if os.path.isdir(dest_apk_src):
+            print(f"\n[OK] Đã decompile xong {JOYOSE_APK_NAME}")
+            return True
+        print(f"\n[WARN] Lệnh decompile đã chạy nhưng không tạo thư mục {dest_apk_src}")
+        return False
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi decompile {JOYOSE_APK_NAME}: {exc}")
+        return False
+
+
+def recompile_joyose_apk(work_dir: str, project_dir: str = None) -> bool:
+    """Rebuild Joyose.apk from Joyose_apk_src via APKEditor.jar."""
+    JOYOSE_APK_NAME = "Joyose.apk"
+    JOYOSE_APK_SRC_DIR_NAME = "Joyose_apk_src"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    APK_EDITOR_FRAMEWORK_VERSION = read_sdk(project_dir or work_dir)
+
+    print("\n[INFO] Đang recompile Joyose.apk...")
+
+    apk_src_dir = os.path.join(work_dir, JOYOSE_APK_SRC_DIR_NAME)
+    output_apk = os.path.join(work_dir, JOYOSE_APK_NAME)
+
+    apk_editor_jar = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+    if not os.path.isfile(apk_editor_jar):
+        apk_editor_jar = os.path.join(cwd_path, "bin", "apktool", APK_EDITOR_JAR_NAME)
+
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để build lại APK")
+        return False
+
+    if not os.path.isfile(apk_editor_jar):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_jar}")
+        return False
+
+    try:
+        if os.path.exists(output_apk):
+            os.remove(output_apk)
+
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_jar,
+            "b",
+            "-framework-version",
+            str(APK_EDITOR_FRAMEWORK_VERSION),
+            "-i",
+            apk_src_dir,
+            "-o",
+            output_apk,
+        ]
+        print(f"\n[INFO] Đang build lại {JOYOSE_APK_NAME} từ {JOYOSE_APK_SRC_DIR_NAME}...")
+        subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=work_dir)
+
+        if not os.path.isfile(output_apk):
+            print("\n[ERROR] Build lại Joyose thất bại: không tạo được file output")
+            return False
+
+        print(f"\n[OK] Build lại thành công -> {output_apk}")
+        shutil.rmtree(apk_src_dir, ignore_errors=True)
+        return True
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        if err:
+            print(f"\n[ERROR] Lỗi khi build lại {JOYOSE_APK_NAME}: {err}")
+        else:
+            print(f"\n[ERROR] Lỗi khi build lại {JOYOSE_APK_NAME} (exit code {exc.returncode})")
+        return False
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi build lại {JOYOSE_APK_NAME}: {exc}")
+        return False
+
+
+def restore_recompiled_joyose_to_project(project_dir: str, work_dir: str) -> bool:
+    """Move rebuilt Joyose.apk back to its original partition path."""
+    JOYOSE_APK_NAME = "Joyose.apk"
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+
+    rebuilt_apk = os.path.join(work_dir, JOYOSE_APK_NAME)
+    apk_editor_in_workdir = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+
+    if not os.path.isfile(rebuilt_apk):
+        print(f"\n[ERROR] Không tìm thấy APK đã build lại tại {rebuilt_apk}")
+        return False
+
+    target_apk = _find_joyose_apk(project_dir)
+    if target_apk is None:
+        print(f"\n[ERROR] Không tìm thấy đích {JOYOSE_APK_NAME} để ghi đè")
+        return False
+
+    try:
+        if os.path.exists(target_apk):
+            try:
+                os.remove(target_apk)
+            except Exception:
+                pass
+        shutil.move(rebuilt_apk, target_apk)
+        print(f"\n[OK] Đã di chuyển {JOYOSE_APK_NAME} mới build -> {target_apk}")
+
+        if os.path.exists(apk_editor_in_workdir):
+            try:
+                os.remove(apk_editor_in_workdir)
+            except Exception:
+                pass
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi khôi phục {JOYOSE_APK_NAME}: {exc}")
+        return False
+
+
+def _stage_joyose_force_max_fps(apk_src_dir: str) -> bool:
+    """Copy ``bin/maxfps/ForceMaxFps.smali`` into Joyose as ``Lcom/xiaomi/joyose/utils/ForceMaxFps;``."""
+    src_path = os.path.join(cwd_path, "bin", "maxfps", "ForceMaxFps.smali")
+    if not os.path.isfile(src_path):
+        print(f"\n[ERROR] Không tìm thấy ForceMaxFps.smali tại {src_path}")
+        return False
+
+    dest_path = os.path.join(
+        apk_src_dir, "smali", "classes", "com", "xiaomi", "joyose", "utils", "ForceMaxFps.smali"
+    )
+    try:
+        with open(src_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        content = content.replace("Lcom/miui/powerkeeper/utils/ForceMaxFps;", _JOYOSE_FORCE_MAX_FPS_DESC)
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        with open(dest_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        print(f"[OK] Đã stage ForceMaxFps.smali (Joyose) -> {dest_path}")
+        return True
+    except Exception as exc:
+        print(f"[ERROR] Lỗi khi stage ForceMaxFps.smali cho Joyose: {exc}")
+        return False
+
+
+def _find_smali_containing(apk_src_dir: str, required_substrings: tuple[str, ...]) -> str | None:
+    """Find the first ``.smali`` file under ``apk_src_dir/smali`` containing all ``required_substrings``."""
+    smali_root = os.path.join(apk_src_dir, "smali")
+    if not os.path.isdir(smali_root):
+        return None
+    for dirpath, dirnames, filenames in os.walk(smali_root):
+        dirnames.sort()
+        # Skip third-party library packages for speed
+        rel = os.path.relpath(dirpath, smali_root).replace("\\", "/")
+        parts = rel.split("/")
+        if len(parts) >= 2 and parts[1] in ("androidx", "kotlin", "kotlinx", "okhttp3", "okio"):
+            dirnames[:] = []
+            continue
+        for fname in sorted(filenames):
+            if not fname.endswith(".smali"):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            if all(sub in text for sub in required_substrings):
+                return fpath
+    return None
+
+
+def _parse_smali_param_types(method_header: str) -> list[str]:
+    """Extract ordered JVM type descriptors from a ``.method`` header's ``(...)`` parameter list."""
+    m = re.search(r"\(([^)]*)\)", method_header)
+    if not m:
+        return []
+    sig = m.group(1)
+    types: list[str] = []
+    i = 0
+    n = len(sig)
+    while i < n:
+        start = i
+        while i < n and sig[i] == "[":
+            i += 1
+        if i >= n:
+            break
+        if sig[i] == "L":
+            semi = sig.find(";", i)
+            if semi == -1:
+                break
+            i = semi + 1
+        else:
+            i += 1
+        types.append(sig[start:i])
+    return types
+
+
+def _find_context_param_reg(method_header: str) -> str | None:
+    """Return the smali ``pN`` register name holding ``Landroid/content/Context;`` in ``method_header``."""
+    is_static = bool(re.search(r"\bstatic\b", method_header))
+    reg_idx = 0 if is_static else 1
+    for t in _parse_smali_param_types(method_header):
+        if t == "Landroid/content/Context;":
+            return f"p{reg_idx}"
+        reg_idx += 2 if t in ("J", "D") else 1
+    return None
+
+
+def _inject_joyose_guard_into_method(method_block: str, guard_snippet: str) -> tuple[str, bool]:
+    """Insert ``guard_snippet`` right after ``.locals`` / ``.registers`` in ``method_block``.
+
+    Bumps ``.locals 0`` -> ``.locals 1`` when needed so ``v0`` is always valid.
+    Idempotent via ``_JOYOSE_PATCH_MARKER`` / ``ForceMaxFps;->isForceMaxFps``.
+    """
+    if _JOYOSE_PATCH_MARKER in method_block or "ForceMaxFps;->isForceMaxFps" in method_block:
+        return method_block, False
+
+    decl = re.search(r"([ \t]*\.(?:locals|registers)[ \t]+)(\d+)([ \t]*\r?\n)", method_block)
+    if not decl:
+        return method_block, False
+
+    prefix, count_str, nl = decl.group(1), decl.group(2), decl.group(3)
+    count = int(count_str)
+    if ".locals" in prefix and count < 1:
+        count = 1
+    updated_decl = f"{prefix}{count}{nl}"
+    patched = (
+        method_block[: decl.start()]
+        + updated_decl
+        + "\n"
+        + guard_snippet
+        + "\n"
+        + method_block[decl.end() :]
+    )
+    return patched, True
+
+
+def _patch_joyose_midf_utils(apk_src_dir: str) -> int:
+    """Guard ``MiDFUtils`` (/data/system/mcd/df writers) with ``ForceMaxFps.isForceMaxFps``.
+
+    Locates ``MiDFUtils`` dynamically by ``SmartPhoneTag_MiDFUtils`` + ``/data/system/mcd/df``
+    (``utils/u.smali`` on A15, ``utils/w.smali`` on A16) and patches both static writers:
+      * ``(Landroid/content/Context;Ljava/lang/String;FI)V``
+      * ``(Landroid/content/Context;Ljava/lang/String;II)V``
+    When ForceMaxFps is active and ``p1`` (packageName) is non-null, clears ``p1`` to ``null``
+    so the method executes its built-in reset branch (writing ``""`` to ``/data/system/mcd/df``,
+    running ``chmod 0666``, and skipping Qsync/ExecCmdByDF/DisplayRefreshRateUtil throttling).
+    """
+    target_file = _find_smali_containing(apk_src_dir, ("SmartPhoneTag_MiDFUtils", "/data/system/mcd/df"))
+    if not target_file:
+        print("[WARN] Joyose max_fps: không tìm thấy MiDFUtils (/data/system/mcd/df)")
+        return 0
+
+    with open(target_file, "r", encoding="utf-8", errors="ignore") as fh:
+        content = fh.read()
+
+    guard = (
+        f"    {_JOYOSE_PATCH_MARKER}\n"
+        "    if-eqz p1, :cond_ur_maxfps_skip\n"
+        "    move-object/from16 v0, p0\n"
+        f"    invoke-static {{v0}}, {_JOYOSE_FORCE_MAX_FPS_DESC}->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "    move-result v0\n"
+        "    if-eqz v0, :cond_ur_maxfps_skip\n"
+        "    const/4 v0, 0x0\n"
+        "    move-object/from16 p1, v0\n"
+        "    :cond_ur_maxfps_skip"
+    )
+
+    method_pat = re.compile(
+        r"(\.method[ \t]+public[ \t]+static[ \t]+\w+\(Landroid/content/Context;Ljava/lang/String;[FI]I\)V\b.*?\.end method)",
+        re.DOTALL,
+    )
+    patched_count = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal patched_count
+        block = match.group(1)
+        if "/data/system/mcd/df" not in block:
+            return block
+        new_block, changed = _inject_joyose_guard_into_method(block, guard)
+        if changed:
+            patched_count += 1
+        return new_block
+
+    updated = method_pat.sub(_repl, content)
+    if patched_count > 0:
+        with open(target_file, "w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
+        print(f"[OK] Joyose max_fps: đã patch {patched_count} method MiDFUtils trong {os.path.basename(target_file)}")
+    else:
+        print(f"[OK] Joyose max_fps: MiDFUtils trong {os.path.basename(target_file)} đã được patch hoặc không thay đổi")
+    return patched_count
+
+
+def _patch_joyose_dfi_monitor(apk_src_dir: str) -> int:
+    """Guard ``GameDFIMonitor`` (/data/system/mcd/dfi writer) with ``ForceMaxFps.isForceMaxFps``.
+
+    Locates ``GameDFIMonitor`` dynamically by ``/data/system/mcd/dfi`` (``q0/h.smali`` on A15,
+    ``s0/h.smali`` on A16) and clears ``p2`` (packageName) to ``null`` when ForceMaxFps is ON,
+    causing the method to write ``""`` to ``/data/system/mcd/dfi``.
+    """
+    target_file = _find_smali_containing(apk_src_dir, ("/data/system/mcd/dfi",))
+    if not target_file:
+        print("[WARN] Joyose max_fps: không tìm thấy GameDFIMonitor (/data/system/mcd/dfi)")
+        return 0
+
+    with open(target_file, "r", encoding="utf-8", errors="ignore") as fh:
+        content = fh.read()
+
+    guard = (
+        f"    {_JOYOSE_PATCH_MARKER}\n"
+        "    if-eqz p2, :cond_ur_maxfps_skip\n"
+        "    move-object/from16 v0, p1\n"
+        f"    invoke-static {{v0}}, {_JOYOSE_FORCE_MAX_FPS_DESC}->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "    move-result v0\n"
+        "    if-eqz v0, :cond_ur_maxfps_skip\n"
+        "    const/4 v0, 0x0\n"
+        "    move-object/from16 p2, v0\n"
+        "    :cond_ur_maxfps_skip"
+    )
+
+    method_pat = re.compile(
+        r"(\.method[ \t]+public[ \t]+\w+\(Landroid/content/Context;Ljava/lang/String;I\)V\b.*?\.end method)",
+        re.DOTALL,
+    )
+    patched_count = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal patched_count
+        block = match.group(1)
+        if "/data/system/mcd/dfi" not in block:
+            return block
+        new_block, changed = _inject_joyose_guard_into_method(block, guard)
+        if changed:
+            patched_count += 1
+        return new_block
+
+    updated = method_pat.sub(_repl, content)
+    if patched_count > 0:
+        with open(target_file, "w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
+        print(f"[OK] Joyose max_fps: đã patch {patched_count} method GameDFIMonitor trong {os.path.basename(target_file)}")
+    return patched_count
+
+
+def _patch_joyose_mtk_target_fps(apk_src_dir: str) -> int:
+    """Guard MTK FPSGO target-FPS throttling (``fstb_fps_list`` / perflock) with ``ForceMaxFps``."""
+    target_file = _find_smali_containing(apk_src_dir, ("fstb_fps_list",))
+    if not target_file:
+        print("[WARN] Joyose max_fps: không tìm thấy MtkTargetFps (fstb_fps_list)")
+        return 0
+
+    with open(target_file, "r", encoding="utf-8", errors="ignore") as fh:
+        content = fh.read()
+
+    guard = (
+        f"    {_JOYOSE_PATCH_MARKER}\n"
+        "    move-object/from16 v0, p0\n"
+        f"    invoke-static {{v0}}, {_JOYOSE_FORCE_MAX_FPS_DESC}->isForceMaxFps(Landroid/content/Context;)Z\n"
+        "    move-result v0\n"
+        "    if-eqz v0, :cond_ur_maxfps_skip\n"
+        "    return-void\n"
+        "    :cond_ur_maxfps_skip"
+    )
+
+    method_pat = re.compile(
+        r"(\.method[ \t]+public[ \t]+static[ \t]+\w+\(Landroid/content/Context;Ljava/lang/String;II\)V\b.*?\.end method)",
+        re.DOTALL,
+    )
+    patched_count = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal patched_count
+        block = match.group(1)
+        new_block, changed = _inject_joyose_guard_into_method(block, guard)
+        if changed:
+            patched_count += 1
+        return new_block
+
+    updated = method_pat.sub(_repl, content)
+    if patched_count > 0:
+        with open(target_file, "w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
+        print(f"[OK] Joyose max_fps: đã patch {patched_count} method MtkTargetFps trong {os.path.basename(target_file)}")
+    return patched_count
+
+
+def _patch_joyose_override_game_freshrate(apk_src_dir: str) -> int:
+    """Guard ``OVERRIDE_GAME_FRESHRATE`` broadcast sender in ``DisplayRefreshRateUtil`` with ``ForceMaxFps``."""
+    target_file = _find_smali_containing(apk_src_dir, ("com.xiaomi.joyose.OVERRIDE_GAME_FRESHRATE",))
+    if not target_file:
+        print("[WARN] Joyose max_fps: không tìm thấy DisplayRefreshRateUtil (OVERRIDE_GAME_FRESHRATE)")
+        return 0
+
+    with open(target_file, "r", encoding="utf-8", errors="ignore") as fh:
+        content = fh.read()
+
+    method_pat = re.compile(r"(\.method[^\n]*\n.*?\.end method)", re.DOTALL)
+    patched_count = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal patched_count
+        block = match.group(1)
+        if "com.xiaomi.joyose.OVERRIDE_GAME_FRESHRATE" not in block:
+            return block
+        header = block.splitlines()[0]
+        ctx_reg = _find_context_param_reg(header)
+        if ctx_reg is None:
+            return block
+        guard = (
+            f"    {_JOYOSE_PATCH_MARKER}\n"
+            f"    move-object/from16 v0, {ctx_reg}\n"
+            f"    invoke-static {{v0}}, {_JOYOSE_FORCE_MAX_FPS_DESC}->isForceMaxFps(Landroid/content/Context;)Z\n"
+            "    move-result v0\n"
+            "    if-eqz v0, :cond_ur_maxfps_skip\n"
+            "    return-void\n"
+            "    :cond_ur_maxfps_skip"
+        )
+        new_block, changed = _inject_joyose_guard_into_method(block, guard)
+        if changed:
+            patched_count += 1
+        return new_block
+
+    updated = method_pat.sub(_repl, content)
+    if patched_count > 0:
+        with open(target_file, "w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
+        print(
+            f"[OK] Joyose max_fps: đã patch {patched_count} method OVERRIDE_GAME_FRESHRATE trong {os.path.basename(target_file)}"
+        )
+    return patched_count
+
+
+def _handle_max_fps_joyose(work_dir: str, settings=None) -> None:
+    """Apply Cách 1 ForceMaxFps guard to decompiled ``Joyose_apk_src`` (A15/A16/future).
+
+    Preserves Game Turbo, perflocks, touch boost, and CloudConfig while preventing
+    Joyose from throttling game FPS via ``/data/system/mcd/df``, ``/data/system/mcd/dfi``,
+    MTK ``fstb_fps_list``, and ``OVERRIDE_GAME_FRESHRATE`` whenever ``force_max_fps`` is ON.
+    """
+    apk_src_dir = os.path.join(work_dir, "Joyose_apk_src")
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir}. Hãy chạy export + decompile Joyose trước")
+        return
+
+    if not _stage_joyose_force_max_fps(apk_src_dir):
+        return
+
+    midf_cnt = _patch_joyose_midf_utils(apk_src_dir)
+    dfi_cnt = _patch_joyose_dfi_monitor(apk_src_dir)
+    mtk_cnt = _patch_joyose_mtk_target_fps(apk_src_dir)
+    ovr_cnt = _patch_joyose_override_game_freshrate(apk_src_dir)
+    print(
+        f"[OK] Joyose max_fps done: MiDF={midf_cnt}, DFI={dfi_cnt}, "
+        f"MTK={mtk_cnt}, OverrideRefresh={ovr_cnt}"
+    )
 
 
 class _ApkSettingsStub:
@@ -5486,6 +6044,7 @@ def cleanup_apk_staging(source_dir: str | Path) -> None:
         "MiuiSystemUI.apk",
         "Settings.apk",
         "PowerKeeper.apk",
+        "Joyose.apk",
         "Provision.apk",
     ):
         p = src / fname
@@ -5498,6 +6057,7 @@ def cleanup_apk_staging(source_dir: str | Path) -> None:
         "MiuiSystemUI_apk_src",
         "Settings_apk_src",
         "PowerKeeper_apk_src",
+        "Joyose_apk_src",
         "Provision_apk_src",
     ):
         d = src / dname
@@ -5628,6 +6188,29 @@ def run_apk_mods(source_dir: str | Path, group_config: dict[str, list[str]]) -> 
                 raise RuntimeError("Failed to restore recompiled Provision.apk")
             applied["provision"] = ran
             cleanup_apk_staging(src_str)
+
+        # 5. Joyose
+        joyose_keys = [k for k in JOYOSE_MOD_KEYS if k in set(group_config.get("joyose", []))]
+        if joyose_keys:
+            if _find_joyose_apk(src_str) is None:
+                print("\n[WARN] Không tìm thấy Joyose.apk trong ROM - bỏ qua patch Joyose", flush=True)
+            else:
+                print(f"\n=== APK Mod: Joyose ({', '.join(joyose_keys)}) ===", flush=True)
+                if not export_and_decompile_joyose(src_str):
+                    raise RuntimeError("Failed to export/decompile Joyose.apk")
+                ran = []
+                for key in joyose_keys:
+                    fn = globals().get(_JOYOSE_HANDLERS[key])
+                    if fn is not None:
+                        print(f"--- Joyose handler: {key} ---", flush=True)
+                        fn(src_str, settings_stub)
+                        ran.append(key)
+                if not recompile_joyose_apk(src_str):
+                    raise RuntimeError("Failed to recompile Joyose.apk")
+                if not restore_recompiled_joyose_to_project(src_str, src_str):
+                    raise RuntimeError("Failed to restore recompiled Joyose.apk")
+                applied["joyose"] = ran
+                cleanup_apk_staging(src_str)
     finally:
         cleanup_apk_staging(src_str)
 
