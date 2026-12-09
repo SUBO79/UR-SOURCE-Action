@@ -4774,67 +4774,99 @@ def _patch_device_basic_info_presenter(settings_src_dir: str) -> None:
             print(f"\n[OK] Bỏ qua {os.path.basename(presenter_file)}: đã patch initData trước đó")
             return
         
-        # Step 1: Change .locals 8 -> .locals 10
+        # Step 1: Locate .locals N dynamically (A15 uses .locals 7, A16 uses .locals 8)
+        locals_idx = -1
+        orig_locals = -1
         for idx in range(ps + 1, pe + 1):
-            if re.match(r"\s*\.locals\s+8\b", pr_lines[idx]):
-                indent = pr_lines[idx][:len(pr_lines[idx]) - len(pr_lines[idx].lstrip())]
-                pr_lines[idx] = f"{indent}.locals 10\n"
+            m_loc = re.match(r"(\s*)\.locals\s+(\d+)\b", pr_lines[idx])
+            if m_loc:
+                locals_idx = idx
+                orig_locals = int(m_loc.group(2))
                 break
-        
-        # Step 2: Find const-string v1, "cpu_item" and DeviceCardInfo setKey
+
+        if locals_idx == -1 or orig_locals < 0:
+            print(f"\n[WARN] Không tìm thấy .locals trong initData của {os.path.basename(presenter_file)}")
+            return
+
+        # Step 2: Find const-string(/jumbo) vX, "cpu_item" and matching DeviceCardInfo->setKey
         start3_idx = -1
+        str_reg = ""
         for idx in range(ps + 1, pe + 1):
-            if re.search(r'const-string\s+v1,\s*"cpu_item"', pr_lines[idx]):
+            m_cpu = re.search(r'const-string(?:/jumbo)?\s+(v\d+),\s*"cpu_item"', pr_lines[idx])
+            if m_cpu:
                 start3_idx = idx
+                str_reg = m_cpu.group(1)
                 break
-        
-        if start3_idx == -1:
+
+        if start3_idx == -1 or not str_reg:
             print(f"\n[WARN] Không tìm thấy dòng cpu_item trong {os.path.basename(presenter_file)}")
             return
-        
+
         end3_idx = -1
+        card_reg = ""
+        set_key_re = re.compile(
+            r"invoke-virtual\s+\{(v\d+),\s*" + re.escape(str_reg) + r"\},\s*"
+            r"Lcom/android/settings/device/DeviceCardInfo;->setKey\(Ljava/lang/String;\)V"
+        )
         for idx in range(start3_idx + 1, pe + 1):
-            if re.search(
-                r"Lcom/android/settings/device/DeviceCardInfo;->"
-                r"setKey\(Ljava/lang/String;\)V",
-                pr_lines[idx],
-            ):
+            m_key = set_key_re.search(pr_lines[idx])
+            if m_key:
                 end3_idx = idx
+                card_reg = m_key.group(1)
                 break
-        
-        if end3_idx == -1:
+
+        if end3_idx == -1 or not card_reg:
             print(f"\n[WARN] Không tìm thấy DeviceCardInfo setKey trong {os.path.basename(presenter_file)}")
             return
-        
+
+        # If the immediately preceding instruction is ParseMiShopDataUtils->setCpuInfo(str_reg),
+        # replace from there so setCpuInfo is called once with ro.soc.model.
+        replace_start = start3_idx
+        set_cpu_re = re.compile(
+            r"invoke-static\s+\{" + re.escape(str_reg) + r"\},\s*"
+            r"Lcom/android/settings/device/ParseMiShopDataUtils;->setCpuInfo\(Ljava/lang/String;\)V"
+        )
+        for back in range(start3_idx - 1, max(ps, start3_idx - 6), -1):
+            stripped = pr_lines[back].strip()
+            if not stripped or stripped.startswith(".line "):
+                continue
+            if set_cpu_re.search(stripped):
+                replace_start = back
+            break
+
+        # Allocate one fresh scratch register v{orig_locals} and bump .locals by 1
+        tmp_reg = f"v{orig_locals}"
+        indent_loc = pr_lines[locals_idx][:len(pr_lines[locals_idx]) - len(pr_lines[locals_idx].lstrip())]
+        pr_lines[locals_idx] = f"{indent_loc}.locals {orig_locals + 1}\n"
+
         new_block = [
-            "    move-object v7, v1\n",
+            f'    const-string {str_reg}, "ro.soc.model"\n',
             "\n",
-            '    const-string v1, "ro.soc.model"\n',
+            f'    const-string {tmp_reg}, ""\n',
             "\n",
-            '    const-string v8, ""\n',
+            f"    invoke-static {{{str_reg}, {tmp_reg}}}, Landroid/os/SystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;\n",
             "\n",
-            "    invoke-static {v1, v8}, Landroid/os/SystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;\n",
+            f"    move-result-object {str_reg}\n",
             "\n",
-            "    move-result-object v1\n",
+            f"    invoke-static {{{str_reg}}}, Lcom/android/settings/device/ParseMiShopDataUtils;->setCpuInfo(Ljava/lang/String;)V\n",
             "\n",
-            "    invoke-static {v1}, Lcom/android/settings/device/ParseMiShopDataUtils;->setCpuInfo(Ljava/lang/String;)V\n",
+            f"    invoke-virtual {{{card_reg}, {str_reg}}}, Lcom/android/settings/device/DeviceCardInfo;->setValue(Ljava/lang/String;)V\n",
             "\n",
-            "    invoke-virtual {v6, v1}, Lcom/android/settings/device/DeviceCardInfo;->setValue(Ljava/lang/String;)V\n",
+            f'    const-string {str_reg}, "cpu_item"\n',
             "\n",
-            "    .line 297\n",
-            "\n",
-            '    const-string/jumbo v8, "cpu_item"\n',
-            "\n",
-            "    invoke-virtual {v6, v8}, Lcom/android/settings/device/DeviceCardInfo;->setKey(Ljava/lang/String;)V\n",
+            f"    invoke-virtual {{{card_reg}, {str_reg}}}, Lcom/android/settings/device/DeviceCardInfo;->setKey(Ljava/lang/String;)V\n",
         ]
-        
-        pr_lines[start3_idx:end3_idx + 1] = new_block
+
+        pr_lines[replace_start:end3_idx + 1] = new_block
         pr_lines.insert(ps + 1, "    # device_spes_cpu_patched\n")
-        
+
         with open(presenter_file, 'w', encoding='utf-8', errors='ignore') as f:
             f.writelines(pr_lines)
-        
-        print(f"\n[OK] Đã patch {os.path.basename(presenter_file)}: initData (cpu -> ro.soc.model)")
+
+        print(
+            f"\n[OK] Đã patch {os.path.basename(presenter_file)}: "
+            f"initData (cpu -> ro.soc.model, str={str_reg}, card={card_reg}, locals={orig_locals}->{orig_locals + 1})"
+        )
     
     except Exception as exc:
         print(f"\n[ERROR] Lỗi khi patch DeviceBasicInfoPresenter.smali: {exc}")

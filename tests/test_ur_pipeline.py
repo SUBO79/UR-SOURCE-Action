@@ -378,6 +378,7 @@ class TestUrPipeline(unittest.TestCase):
 
     def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
         import shutil
+        import shutil
         from src.core import apk_mods
 
         # 1. Verify APKEditor.jar launches cleanly under local Java
@@ -603,6 +604,7 @@ class TestUrPipeline(unittest.TestCase):
         import hashlib
         import json
         import shutil
+        import shutil
         from src.core import apk_mods
 
         # 1. Synthetic PowerKeeper tree: verify all 4 new mods + dynamic R8 scan + idempotency
@@ -808,6 +810,7 @@ class TestUrPipeline(unittest.TestCase):
         import io
         import shutil
         import zipfile
+        import shutil
         from src.core import apk_mods
 
         smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
@@ -1048,6 +1051,7 @@ class TestUrPipeline(unittest.TestCase):
             self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
 
     def test_joyose_max_fps_patch_and_real_a15_a16_smali_compile(self) -> None:
+        import shutil
         import shutil
         from src.core import apk_mods
 
@@ -1356,6 +1360,84 @@ class TestUrPipeline(unittest.TestCase):
             self.assertTrue((src / "system_ext" / "framework" / "miui-services.jar").is_file())
             for dname in fm._UNPACKED_DIR_TO_JAR:
                 self.assertFalse((src / dname).exists())
+
+    def test_settings_device_spes_info_real_a15_a16_smali_compile(self) -> None:
+        """Verify _patch_device_basic_info_presenter patches both real Settings A15
+        (v0/v5/.locals 7->8) and A16 (v1/v6/.locals 8->9) cleanly and assembles to DEX.
+        """
+        import shutil
+        from src.core import apk_mods
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        self.assertTrue(smali_jar.is_file())
+
+        cases = [
+            ("Settings_A15_apk_src", "v0", "v5", ".locals 8"),
+            ("Settings_A16_apk_src", "v1", "v6", ".locals 9"),
+        ]
+        found_any = False
+        for folder_name, exp_str_reg, exp_card_reg, exp_locals in cases:
+            src_file = (
+                REPO_ROOT.parent
+                / folder_name
+                / "smali"
+                / "classes3"
+                / "com"
+                / "android"
+                / "settings"
+                / "device"
+                / "DeviceBasicInfoPresenter.smali"
+            )
+            if not src_file.is_file():
+                continue
+            found_any = True
+            with tempfile.TemporaryDirectory() as tmp:
+                settings_dir = Path(tmp) / "Settings_apk_src"
+                dst_cls = settings_dir / "smali" / "classes3"
+                dst_file = dst_cls / "com" / "android" / "settings" / "device" / "DeviceBasicInfoPresenter.smali"
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+
+                apk_mods._patch_device_basic_info_presenter(str(settings_dir))
+
+                patched = dst_file.read_text(encoding="utf-8")
+                self.assertIn("# device_spes_cpu_patched", patched, folder_name)
+                self.assertIn("# getlinenum_patched", patched, folder_name)
+                self.assertIn(exp_locals, patched, folder_name)
+                self.assertIn(f'const-string {exp_str_reg}, "ro.soc.model"', patched, folder_name)
+                self.assertIn(
+                    f"invoke-virtual {{{exp_card_reg}, {exp_str_reg}}}, "
+                    "Lcom/android/settings/device/DeviceCardInfo;->setValue(Ljava/lang/String;)V",
+                    patched,
+                    folder_name,
+                )
+                self.assertIn(
+                    f"invoke-virtual {{{exp_card_reg}, {exp_str_reg}}}, "
+                    "Lcom/android/settings/device/DeviceCardInfo;->setKey(Ljava/lang/String;)V",
+                    patched,
+                    folder_name,
+                )
+
+                # Idempotent re-run must not double-patch
+                apk_mods._patch_device_basic_info_presenter(str(settings_dir))
+                self.assertEqual(dst_file.read_text(encoding="utf-8"), patched, folder_name)
+
+                # Real DEX assembly with smali.jar
+                out_dex = Path(tmp) / f"{folder_name}.dex"
+                proc = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(dst_cls), "-o", str(out_dex), "--api", "33"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"smali.jar failed for {folder_name}:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
+                )
+                self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, folder_name)
+
+        if not found_any:
+            self.skipTest("Local Settings_A15_apk_src / Settings_A16_apk_src not present")
 
 
 if __name__ == "__main__":
