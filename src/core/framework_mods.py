@@ -4085,7 +4085,73 @@ def remove_path_force(path: Path) -> bool:
     return not path.exists()
 
 
-def repack_all_classes(work_dir: str) -> None:
+_UNPACKED_DIR_TO_JAR: dict[str, str] = {
+    "framework_unpacked": "framework.jar",
+    "services_unpacked": "services.jar",
+    "miui_framework_unpacked": "miui-framework.jar",
+    "miui_services_unpacked": "miui-services.jar",
+}
+_DEX_OVERFLOW_MARKER = "unsigned short value out of range"
+FRAMEWORK_REDIVISION_LIMIT = 55000
+
+
+def _is_dex_overflow_error(err_text: str) -> bool:
+    return _DEX_OVERFLOW_MARKER in (err_text or "").lower()
+
+
+def _cleanup_all_unpacked_dirs(source_dir: str | Path) -> None:
+    src = Path(source_dir)
+    for unpacked_name in _UNPACKED_DIR_TO_JAR:
+        target = src / unpacked_name
+        if target.exists():
+            print(f"[redivision] Removing unpacked dir: {unpacked_name}", flush=True)
+            if not remove_path_force(target):
+                shutil.rmtree(target, ignore_errors=True)
+
+
+def redivide_framework_jar(
+    source_dir: str | Path,
+    jar_name: str,
+    limit: int = FRAMEWORK_REDIVISION_LIMIT,
+) -> Path:
+    """Run ``bin/redivision/redivision.jar`` on a staged framework JAR and replace it in place."""
+    src = Path(source_dir)
+    jar_path = src / jar_name
+    if not jar_path.is_file():
+        raise FileNotFoundError(f"Overflowed JAR not found for redivision: {jar_path}")
+
+    rediv_jar = Path(cwd_path) / "bin" / "redivision" / "redivision.jar"
+    if not rediv_jar.is_file():
+        raise FileNotFoundError(f"redivision.jar not found at {rediv_jar}")
+
+    rediv_out = src / f"{jar_path.stem}_redivision{jar_path.suffix}"
+    if rediv_out.exists():
+        rediv_out.unlink()
+
+    print(
+        f"[redivision] Running redivision.jar on {jar_name} (limit={limit}) ...",
+        flush=True,
+    )
+    proc = subprocess.run(
+        ["java", "-jar", str(rediv_jar), str(jar_path), str(limit)],
+        capture_output=True,
+        text=True,
+        cwd=str(src),
+    )
+    if proc.stdout and proc.stdout.strip():
+        print(proc.stdout.strip(), flush=True)
+    if proc.returncode != 0 or not rediv_out.is_file() or rediv_out.stat().st_size == 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"redivision.jar failed for {jar_name} (exit={proc.returncode}): {err}"
+        )
+
+    os.replace(rediv_out, jar_path)
+    print(f"[redivision] Replaced {jar_name} with {rediv_out.name}", flush=True)
+    return jar_path
+
+
+def repack_all_classes(work_dir: str) -> list[str]:
     """Re-assemble each ``smali_classes*`` tree under ``work_dir`` back
     into a DEX file.
 
@@ -4095,12 +4161,18 @@ def repack_all_classes(work_dir: str) -> None:
     with API level 33. On success the directory is removed so the
     framework dir ends up with just the regenerated ``.dex`` plus any
     non-smali entries that were carried along.
+
+    If ``smali.jar`` reports a DEX 64K overflow (``Unsigned short value out of
+    range``), that ``smali_classes*`` folder is skipped so all other classes
+    finish repacking, and the parent ``*_unpacked`` folder name is returned in
+    the overflow list so ``run_framework_mods`` can run ``redivision.jar`` and
+    retry cleanly.
     """
 
     print(f"\n[repack_all_classes]")
     if not work_dir:
         print('\n[ERROR] work_dir is empty')
-        return
+        return []
 
     work_dir = work_dir.rstrip(os.sep)
     source_dir = (
@@ -4115,7 +4187,7 @@ def repack_all_classes(work_dir: str) -> None:
     if not os.path.isfile(smali_jar):
         print(f'\n[ERROR] smali.jar not found at {smali_jar}; '
               'skipping.')
-        return
+        return []
 
     unpacked_dirs: list[str] = []
     for base_name in (
@@ -4134,12 +4206,13 @@ def repack_all_classes(work_dir: str) -> None:
 
     if not unpacked_dirs:
         print('\n[ERROR] No smali_classes* directories to repack.')
-        return
+        return []
 
-    def _assemble_one(dir_path: str) -> str:
+    def _assemble_one(dir_path: str) -> tuple[str, str | None]:
+        parent_name = os.path.basename(os.path.dirname(dir_path))
         output_name = os.path.basename(dir_path).replace('smali_', '', 1) + '.dex'
         output_path = os.path.join(os.path.dirname(dir_path), output_name)
-        print(f'[OK] Repacking -> {os.path.basename(os.path.dirname(dir_path))}/{output_name}', flush=True)
+        print(f'[OK] Repacking -> {parent_name}/{output_name}', flush=True)
         result = subprocess.run(
             [
                 'java', '-jar', smali_jar, 'a',
@@ -4150,16 +4223,43 @@ def repack_all_classes(work_dir: str) -> None:
         )
         if result.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
             err = (result.stderr or result.stdout or '').strip()
+            if _is_dex_overflow_error(err):
+                if os.path.isfile(output_path):
+                    try:
+                        os.remove(output_path)
+                    except OSError:
+                        pass
+                jar_label = _UNPACKED_DIR_TO_JAR.get(parent_name, parent_name)
+                print(
+                    f"[WARN] DEX 64K overflow (Unsigned short value out of range) in "
+                    f"{parent_name}/{os.path.basename(dir_path)}; skipping this classes dir "
+                    f"and queuing {jar_label} for redivision.jar retry.",
+                    flush=True,
+                )
+                return output_path, parent_name
             raise RuntimeError(f"smali failed for {dir_path} (exit={result.returncode}): {err}")
         if not remove_path_force(pathlib.Path(dir_path)):
             print(f"[WARN] Could not remove {dir_path}", flush=True)
-        return output_path
+        return output_path, None
 
+    overflowed_dirs: set[str] = set()
+    first_fatal: Exception | None = None
     workers = min(4, os.cpu_count() or 2)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_assemble_one, d) for d in unpacked_dirs]
         for fut in as_completed(futs):
-            fut.result()
+            try:
+                _out_path, overflow_parent = fut.result()
+                if overflow_parent:
+                    overflowed_dirs.add(overflow_parent)
+            except Exception as exc:
+                if first_fatal is None:
+                    first_fatal = exc
+
+    if first_fatal is not None:
+        raise first_fatal
+
+    return sorted(overflowed_dirs)
 
 
 def repack_all_jar_files(work_dir: str) -> None:
@@ -4736,24 +4836,47 @@ def run_framework_mods(project_dir: str | Path, enabled_keys: list[str]) -> list
     if not staged_core:
         raise RuntimeError(f"Neither framework.jar nor services.jar was staged in {source_dir}")
 
-    unpacked = unpack_framework_jars_and_classes(proj_str)
-    if unpacked == 0:
-        raise RuntimeError(f"No framework JARs were unpacked in {source_dir}")
-
     settings_stub = _SettingsStub(ordered_keys)
-    applied: list[str] = []
-    for key in ordered_keys:
-        handler_name = FRAMEWORK_MOD_HANDLERS.get(key)
-        handler = globals().get(handler_name) if handler_name else None
-        if handler is None:
-            print(f"[WARN] Framework handler not found for {key}; skipping.", flush=True)
-            continue
-        print(f"\n--- Running framework mod: {key} ---", flush=True)
-        handler(proj_str, settings_stub)
-        applied.append(key)
 
-    ensure_framework_build_props(source_dir, ordered_keys)
-    repack_all_classes(proj_str)
+    def _apply_mods_and_repack() -> tuple[list[str], list[str]]:
+        unpacked = unpack_framework_jars_and_classes(proj_str)
+        if unpacked == 0:
+            raise RuntimeError(f"No framework JARs were unpacked in {source_dir}")
+
+        pass_applied: list[str] = []
+        for key in ordered_keys:
+            handler_name = FRAMEWORK_MOD_HANDLERS.get(key)
+            handler = globals().get(handler_name) if handler_name else None
+            if handler is None:
+                print(f"[WARN] Framework handler not found for {key}; skipping.", flush=True)
+                continue
+            print(f"\n--- Running framework mod: {key} ---", flush=True)
+            handler(proj_str, settings_stub)
+            pass_applied.append(key)
+
+        ensure_framework_build_props(source_dir, ordered_keys)
+        overflowed = repack_all_classes(proj_str)
+        return pass_applied, overflowed
+
+    applied, overflowed = _apply_mods_and_repack()
+    if overflowed:
+        overflow_jars = [_UNPACKED_DIR_TO_JAR[d] for d in overflowed if d in _UNPACKED_DIR_TO_JAR]
+        print(
+            f"\n[redivision] DEX overflow detected in {', '.join(overflow_jars)}. "
+            "Cleaning all *_unpacked directories, running redivision.jar, and retrying framework mods...",
+            flush=True,
+        )
+        _cleanup_all_unpacked_dirs(source_dir)
+        for jar_name in overflow_jars:
+            redivide_framework_jar(source_dir, jar_name)
+
+        applied, overflowed_retry = _apply_mods_and_repack()
+        if overflowed_retry:
+            still_bad = [_UNPACKED_DIR_TO_JAR.get(d, d) for d in overflowed_retry]
+            raise RuntimeError(
+                f"DEX 64K overflow persisted even after redivision.jar for: {', '.join(still_bad)}"
+            )
+
     repack_all_jar_files(proj_str)
     restore_repacked_jars_to_project(str(source_dir), str(source_dir))
 

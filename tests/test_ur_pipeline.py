@@ -1241,6 +1241,122 @@ class TestUrPipeline(unittest.TestCase):
                 )
                 self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, ver_name)
 
+    def test_framework_dex_overflow_triggers_redivision_and_retry(self) -> None:
+        """Verify DEX 64K overflow skips only the overflowing classes dir, cleans
+        all *_unpacked dirs, runs real redivision.jar on the overflowing JAR, and
+        retries framework mods cleanly end-to-end.
+        """
+        import zipfile
+        from unittest import mock
+
+        from src.core import framework_mods as fm
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        rediv_jar = REPO_ROOT / "bin" / "redivision" / "redivision.jar"
+        self.assertTrue(smali_jar.is_file())
+        self.assertTrue(rediv_jar.is_file())
+
+        def _make_jar(dest_jar: Path, class_name: str) -> None:
+            dest_jar.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as tmp_build:
+                sm_dir = Path(tmp_build) / "smali"
+                sm_file = sm_dir / f"{class_name}.smali"
+                sm_file.parent.mkdir(parents=True, exist_ok=True)
+                sm_file.write_text(
+                    f".class public L{class_name};\n"
+                    ".super Ljava/lang/Object;\n"
+                    ".method public constructor <init>()V\n"
+                    "    .locals 1\n"
+                    "    invoke-direct {p0}, Ljava/lang/Object;-><init>()V\n"
+                    "    return-void\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+                dex_out = Path(tmp_build) / "classes.dex"
+                r = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(sm_dir), "-o", str(dex_out), "--api", "33"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with zipfile.ZipFile(dest_jar, "w") as zf:
+                    zf.write(dex_out, "classes.dex")
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "rom"
+            src = proj / "Source"
+            _make_jar(src / "system" / "system" / "framework" / "framework.jar", "com/example/FwDummy")
+            _make_jar(src / "system_ext" / "framework" / "miui-services.jar", "com/example/MiuiSvcDummy")
+
+            real_subproc_run = fm.subprocess.run
+            real_redivide = fm.redivide_framework_jar
+            events: list[str] = []
+            overflow_injected = {"done": False}
+            other_dex_assembled_pass1 = {"ok": False}
+
+            def _wrapped_run(cmd, *args, **kwargs):
+                cmd_list = [str(c) for c in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)]
+                if (
+                    len(cmd_list) >= 5
+                    and cmd_list[2].endswith("smali.jar")
+                    and cmd_list[3] == "a"
+                ):
+                    smali_target = cmd_list[4]
+                    if (
+                        "miui_services_unpacked" in smali_target
+                        and not overflow_injected["done"]
+                    ):
+                        overflow_injected["done"] = True
+                        events.append("injected_overflow_miui_services")
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            1,
+                            stdout="",
+                            stderr="Caused by: Unsigned short value out of range: 65536",
+                        )
+                    res = real_subproc_run(cmd, *args, **kwargs)
+                    if "framework_unpacked" in smali_target and res.returncode == 0:
+                        other_dex_assembled_pass1["ok"] = True
+                    return res
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            def _wrapped_redivide(source_dir, jar_name, limit=fm.FRAMEWORK_REDIVISION_LIMIT):
+                # All *_unpacked dirs must already be cleaned before redivision runs
+                for dname in fm._UNPACKED_DIR_TO_JAR:
+                    self.assertFalse((Path(source_dir) / dname).exists(), f"{dname} was not deleted before redivision")
+                events.append(f"redivide:{jar_name}")
+                return real_redivide(source_dir, jar_name, limit=limit)
+
+            handler_calls = {"count": 0}
+
+            def _fake_handler(work_dir, settings):
+                handler_calls["count"] += 1
+                events.append(f"mod_pass_{handler_calls['count']}")
+
+            with (
+                mock.patch.object(fm.subprocess, "run", side_effect=_wrapped_run),
+                mock.patch.object(fm, "redivide_framework_jar", side_effect=_wrapped_redivide),
+                mock.patch.object(fm, "_handle_disable_flag_secure", side_effect=_fake_handler),
+            ):
+                applied = fm.run_framework_mods(proj, ["disable_flag_secure"])
+
+            self.assertEqual(applied, ["disable_flag_secure"])
+            self.assertTrue(other_dex_assembled_pass1["ok"], "Other classes should continue repacking on pass 1")
+            self.assertEqual(handler_calls["count"], 2, "Framework mods must re-run after redivision")
+            self.assertEqual(
+                events,
+                [
+                    "mod_pass_1",
+                    "injected_overflow_miui_services",
+                    "redivide:miui-services.jar",
+                    "mod_pass_2",
+                ],
+            )
+            self.assertTrue((src / "system" / "system" / "framework" / "framework.jar").is_file())
+            self.assertTrue((src / "system_ext" / "framework" / "miui-services.jar").is_file())
+            for dname in fm._UNPACKED_DIR_TO_JAR:
+                self.assertFalse((src / dname).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
