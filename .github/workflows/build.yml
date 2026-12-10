@@ -72,6 +72,11 @@ on:
         required: false
         default: true
         type: boolean
+      mod_overrides:
+        description: 'Optional comma-separated config.env mod overrides (e.g. fonts_mod=false,enable_joyose_mods=false)'
+        required: false
+        default: ''
+        type: string
   workflow_call:
     inputs:
       input_url:
@@ -132,6 +137,10 @@ on:
         required: false
         default: true
         type: boolean
+      mod_overrides:
+        required: false
+        default: ''
+        type: string
 
 jobs:
   build:
@@ -165,6 +174,8 @@ jobs:
           chmod +x build.sh uploadROM.sh functions.sh bin/ddevice/getROM.sh bin/Linux/x86_64/* scripts/ur_pipeline.py
 
       - name: Configure Build Options
+        env:
+          MOD_OVERRIDES: ${{ inputs.mod_overrides }}
         run: |
           sed -i "s/^upload_gdrive=.*/upload_gdrive=${{ inputs.upload_gdrive }}/" config.env
           sed -i "s/^enable_framework_mods=.*/enable_framework_mods=${{ inputs.enable_framework_mods }}/" config.env
@@ -177,6 +188,7 @@ jobs:
           sed -i "s/^enable_system_mods=.*/enable_system_mods=${{ inputs.enable_system_mods }}/" config.env
           sed -i "s/^auto_copy_gms=.*/auto_copy_gms=${{ inputs.auto_copy_gms }}/" config.env
           sed -i "s/^auto_debloat=.*/auto_debloat=${{ inputs.auto_debloat }}/" config.env
+          python3 scripts/apply_mod_overrides.py config.env
           cat config.env
 
       - name: Download Mod Assets from Release (assets-v1)

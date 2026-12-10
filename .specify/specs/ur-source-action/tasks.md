@@ -11,3 +11,4 @@
 - [x] T9: Add Joyose.apk `max_fps` mod (Cách 1 — `ForceMaxFps` guard on `MiDFUtils` `/data/system/mcd/df`, `GameDFIMonitor` `/data/system/mcd/dfi`, `MtkTargetFps` `fstb_fps_list`, and `DisplayRefreshRateUtil` `OVERRIDE_GAME_FRESHRATE`) with A15 & A16 `smali.jar` DEX tests
 - [x] T10: Add cloud batch-build workflow (`.github/workflows/build-all.yml`, `workflow_call` on `build.yml`, `device.txt`, `scripts/resolve_devices.py`, state tracking via release `build-state`, and unit tests)
 - [x] T11: Add DEX 64K overflow (`Unsigned short value out of range`) recovery in `framework_mods.py` using `bin/redivision/redivision.jar` + clean framework mod retry and unit tests
+- [x] T12: Add granular `mod_overrides` input in `build.yml` (`workflow_dispatch` + `workflow_call`) and allowlisted `scripts/apply_mod_overrides.py` + unit tests for Framework, APK, and System per-mod overrides

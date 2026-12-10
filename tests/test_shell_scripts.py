@@ -117,6 +117,8 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("easimon/maximize-build-space@master", workflow)
         self.assertIn("openjdk-17-jdk-headless", workflow)
         self.assertIn("gh release download assets-v1", workflow)
+        self.assertIn("mod_overrides:", workflow)
+        self.assertIn("scripts/apply_mod_overrides.py", workflow)
         self.assertIn("--break-system-packages", workflow)
         self.assertIn('python3 notify.py start "$GITHUB_REPOSITORY" "$INPUT_URL"', workflow)
         self.assertIn('python3 notify.py "$BUILD_STATUS" "$GITHUB_REPOSITORY" "$INPUT_URL"', workflow)
@@ -195,6 +197,57 @@ resolve_name "FUXI" "OS2.0.215.0.VMCCNXM" "" "06122026"
                 "HyperUR_FUXI_OS2.0.215.0.VMCCNXM_15_06122026.zip",
             ],
         )
+
+    def test_apply_mod_overrides_allowlist_and_update(self) -> None:
+        import importlib.util
+        import tempfile
+
+        mod_path = REPO_ROOT / "scripts" / "apply_mod_overrides.py"
+        spec = importlib.util.spec_from_file_location("apply_mod_overrides", mod_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Ensure every boolean mod key in config.env (except upload_gdrive) is in ALLOWED_MOD_KEYS
+        cfg_lines = (REPO_ROOT / "config.env").read_text(encoding="utf-8").splitlines()
+        cfg_bool_keys = {
+            ln.split("=", 1)[0].strip()
+            for ln in cfg_lines
+            if ln.strip() and not ln.strip().startswith("#") and "=" in ln
+            and ln.split("=", 1)[1].strip() in ("true", "false")
+            and ln.split("=", 1)[0].strip() != "upload_gdrive"
+        }
+        self.assertEqual(cfg_bool_keys, set(mod.ALLOWED_MOD_KEYS))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cfg = Path(tmp) / "config.env"
+            tmp_cfg.write_bytes((REPO_ROOT / "config.env").read_bytes())
+
+            applied, ignored = mod.apply_overrides_to_config(
+                tmp_cfg,
+                "fonts_mod=false,enable_joyose_mods=false,dark_app_mode=FALSE,"
+                "gdrive_folder_id=hacked,unknown_key=false,badtoken,auto_prop=maybe",
+            )
+            self.assertEqual(
+                applied,
+                {
+                    "fonts_mod": "false",
+                    "enable_joyose_mods": "false",
+                    "dark_app_mode": "false",
+                },
+            )
+            self.assertEqual(
+                ignored,
+                ["gdrive_folder_id=hacked", "unknown_key=false", "badtoken", "auto_prop=maybe"],
+            )
+            updated_bytes = tmp_cfg.read_bytes()
+            self.assertNotIn(b"\r\n", updated_bytes)
+            updated = updated_bytes.decode("utf-8")
+            self.assertIn("fonts_mod=false\n", updated)
+            self.assertIn("enable_joyose_mods=false\n", updated)
+            self.assertIn("dark_app_mode=false\n", updated)
+            self.assertIn("gdrive_folder_id=1hxTHOs5ua7Q5uWs236hGW_6X7jxaifKq\n", updated)
+            self.assertIn("auto_prop=true\n", updated)
 
 
 if __name__ == "__main__":
