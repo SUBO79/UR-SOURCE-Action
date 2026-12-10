@@ -1439,6 +1439,88 @@ class TestUrPipeline(unittest.TestCase):
         if not found_any:
             self.skipTest("Local Settings_A15_apk_src / Settings_A16_apk_src not present")
 
+    def test_android17_powerkey_enable_gemini_and_keystore_spi_smali_compile(self) -> None:
+        """Verify enable_cts/enable_gemini patches A17 PowerKeyRule.onMiuiLongPress(Object, J)V
+        and _patch_androidkeystore_spi_wukong preserves move-result-object, compiling cleanly to DEX.
+        """
+        import shutil
+        from src.core import framework_mods as fm
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        self.assertTrue(smali_jar.is_file())
+
+        a17_powerkey = (
+            REPO_ROOT.parent
+            / "frameworkA17"
+            / "miui_services_unpacked"
+            / "smali_classes"
+            / "com"
+            / "android"
+            / "server"
+            / "input"
+            / "shortcut"
+            / "singlekeyrule"
+            / "PowerKeyRule.smali"
+        )
+        a17_ks_spi = (
+            REPO_ROOT.parent
+            / "frameworkA17"
+            / "framework_unpacked"
+            / "smali_classes3"
+            / "android"
+            / "security"
+            / "keystore2"
+            / "AndroidKeyStoreSpi.smali"
+        )
+        if not (a17_powerkey.is_file() and a17_ks_spi.is_file()):
+            self.skipTest("Local frameworkA17 directory not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "rom"
+            pk_cls = proj / "Source" / "miui_services_unpacked" / "smali_classes"
+            pk_dst = pk_cls / "com" / "android" / "server" / "input" / "shortcut" / "singlekeyrule" / "PowerKeyRule.smali"
+            pk_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(a17_powerkey, pk_dst)
+
+            fm._handle_enable_cts(str(proj), fm._SettingsStub(["enable_cts"]))
+            pk_txt = pk_dst.read_text(encoding="utf-8")
+            self.assertIn("hyperur_gemini", pk_txt)
+            self.assertIn("hyperur_cts", pk_txt)
+            self.assertIn(".method protected onMiuiLongPress(Ljava/lang/Object;J)V", pk_txt)
+            self.assertIn("OriginalPowerKeyRuleBridge;->onKeyGesture(Ljava/lang/Object;)V", pk_txt)
+
+            out_pk_dex = Path(tmp) / "powerkey_a17.dex"
+            p1 = subprocess.run(
+                ["java", "-jar", str(smali_jar), "a", str(pk_cls), "-o", str(out_pk_dex), "--api", "33"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p1.returncode, 0, f"PowerKeyRule smali failed:\n{p1.stderr}")
+
+            ks_cls = proj / "Source" / "framework_unpacked" / "smali_classes3"
+            ks_dst = ks_cls / "android" / "security" / "keystore2" / "AndroidKeyStoreSpi.smali"
+            ks_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(a17_ks_spi, ks_dst)
+
+            self.assertTrue(fm._patch_androidkeystore_spi_wukong(str(ks_dst)))
+            ks_txt = ks_dst.read_text(encoding="utf-8")
+            self.assertIn(
+                "maybePatchKeyEntryResponse(Ljava/lang/String;Landroid/system/keystore2/KeyEntryResponse;)Landroid/system/keystore2/KeyEntryResponse;\n\n    move-result-object v1",
+                ks_txt,
+            )
+            self.assertIn(
+                "maybeSwapLoadedKey(Ljava/lang/String;Ljava/security/Key;)Ljava/security/Key;\n\n    move-result-object v0",
+                ks_txt,
+            )
+
+            out_ks_dex = Path(tmp) / "keystore_spi_a17.dex"
+            p2 = subprocess.run(
+                ["java", "-jar", str(smali_jar), "a", str(ks_cls), "-o", str(out_ks_dex), "--api", "33"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p2.returncode, 0, f"AndroidKeyStoreSpi smali failed:\n{p2.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
