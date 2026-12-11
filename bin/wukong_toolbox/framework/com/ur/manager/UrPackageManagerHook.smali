@@ -17,7 +17,7 @@
 
 # direct methods
 .method static constructor <clinit>()V
-    .registers 17
+    .registers 19
 
     .line 10
     const-string v0, "com.google.android.apps.photos.NEXUS_PRELOAD"
@@ -31,6 +31,10 @@
     sput-object v0, Lcom/ur/manager/UrPackageManagerHook;->PHOTOS_FEATURES_TO_ENABLE:[Ljava/lang/String;
 
     .line 14
+    const-string v17, "com.google.android.feature.PIXEL_2026_MIDYEAR_EXPERIENCE"
+
+    const-string v18, "com.google.android.feature.PIXEL_2026_EXPERIENCE"
+
     const-string v15, "com.google.android.feature.PIXEL_2025_MIDYEAR_EXPERIENCE"
 
     const-string v16, "com.google.android.feature.PIXEL_2025_EXPERIENCE"
@@ -63,7 +67,7 @@
 
     const-string v14, "com.google.android.feature.PIXEL_2024_EXPERIENCE"
 
-    filled-new-array/range {v1 .. v16}, [Ljava/lang/String;
+    filled-new-array/range {v1 .. v18}, [Ljava/lang/String;
 
     move-result-object v0
 

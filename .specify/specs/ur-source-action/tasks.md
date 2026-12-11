@@ -12,3 +12,4 @@
 - [x] T10: Add cloud batch-build workflow (`.github/workflows/build-all.yml`, `workflow_call` on `build.yml`, `device.txt`, `scripts/resolve_devices.py`, state tracking via release `build-state`, and unit tests)
 - [x] T11: Add DEX 64K overflow (`Unsigned short value out of range`) recovery in `framework_mods.py` using `bin/redivision/redivision.jar` + clean framework mod retry and unit tests
 - [x] T12: Add granular `mod_overrides` input in `build.yml` (`workflow_dispatch` + `workflow_call`) and allowlisted `scripts/apply_mod_overrides.py` + unit tests for Framework, APK, and System per-mod overrides
+- [x] T13: Fix Android 17 (API 37) Google Photos / app spoofing in `wukong_toolbox` by stripping `final` from spoofed `android/os/Build` & `Build$VERSION` fields (`framework_mods.py`) and adding `PIXEL_2026_*` disable features in `UrPackageManagerHook.smali` + real `smali.jar` DEX tests

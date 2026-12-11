@@ -1908,6 +1908,32 @@ def wukong_toolbox(work_dir, settings=None):
         except Exception as exc:
             print(f"\n[ERROR] {filename} failed: {exc}")
 
+    # Android 17 (API 37) ART blocks Field.set() on static final fields for targetSdk 37 apps
+    # (e.g. Google Photos), throwing IllegalAccessException in UrInstrumentationHook.setPropValue().
+    # Removing ACC_FINAL from spoofed Build / Build$VERSION fields restores runtime spoofing cleanly.
+    build_mutable_targets = [
+        (
+            "android/os/Build.smali",
+            ("BRAND", "MANUFACTURER", "DEVICE", "PRODUCT", "MODEL", "FINGERPRINT", "ID", "TAGS", "TYPE"),
+        ),
+        (
+            "android/os/Build$VERSION.smali",
+            ("SECURITY_PATCH",),
+        ),
+    ]
+    for rel_path, field_names in build_mutable_targets:
+        file_path = _find_smali_relpath(framework_base, rel_path)
+        if not file_path:
+            print(f"\n[ERROR] Not found: {rel_path}")
+            continue
+        try:
+            if _patch_build_mutable_spoof_fields_wukong(file_path, field_names):
+                print(f"\n[OK] Patched mutable spoof fields in {rel_path}")
+            else:
+                print(f"\n[INFO] {rel_path}: spoof fields already mutable or skipped")
+        except Exception as exc:
+            print(f"\n[ERROR] {rel_path} failed: {exc}")
+
     if not os.path.isdir(services_base):
         print(f"\n[ERROR] services_unpacked not found: {services_base}")
     else:
@@ -1942,6 +1968,59 @@ def wukong_toolbox(work_dir, settings=None):
         print(f"\n[OK] Merged {file_count} file(s) from system_ext into {system_ext_dest}")
     except Exception as exc:
         print(f"\n[ERROR] system_ext merge failed: {exc}")
+
+
+def _find_smali_relpath(root_dir, rel_path):
+    """Locate ``rel_path`` (e.g. ``android/os/Build.smali``) across ``smali_classes*`` subtrees."""
+    if not root_dir or not rel_path or not os.path.isdir(root_dir):
+        return None
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    direct = os.path.join(root_dir, *parts)
+    if os.path.isfile(direct):
+        return direct
+    for entry in sorted(os.listdir(root_dir)):
+        sub = os.path.join(root_dir, entry)
+        if os.path.isdir(sub):
+            cand = os.path.join(sub, *parts)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def _patch_build_mutable_spoof_fields_wukong(file_path, field_names):
+    """Strip ``final`` from spoofed ``Build`` / ``Build$VERSION`` static String fields.
+
+    Android 17 (API 37) ART rejects ``Field.set()`` on ``static final`` fields with
+    ``IllegalAccessException`` for apps targeting API 37+. These fields are initialized
+    dynamically in ``<clinit>`` (not compile-time constants), so stripping ``final`` is
+    binary-compatible and allows ``UrInstrumentationHook.setPropValue()`` to work on A17+.
+    """
+    import re as _re
+
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            lines = fh.readlines()
+    except Exception as exc:
+        print(f"\n[ERROR] Read failed for {file_path}: {exc}")
+        return False
+
+    name_alt = "|".join(_re.escape(n) for n in field_names)
+    pattern = _re.compile(
+        rf"^(\.field\s+(?:public|protected|private)\s+static)\s+final\b(.*\b(?:{name_alt}):Ljava/lang/String;)(\r?\n?)$"
+    )
+    changed = 0
+    out_lines = []
+    for line in lines:
+        new_line, n = pattern.subn(r"\1\2\3", line, count=1)
+        if n:
+            changed += n
+        out_lines.append(new_line)
+
+    if changed:
+        with open(file_path, "w", encoding="utf-8", errors="ignore") as fh:
+            fh.write("".join(out_lines))
+        return True
+    return False
 
 
 def _patch_application_package_manager_wukong(file_path):

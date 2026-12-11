@@ -1521,6 +1521,114 @@ class TestUrPipeline(unittest.TestCase):
             )
             self.assertEqual(p2.returncode, 0, f"AndroidKeyStoreSpi smali failed:\n{p2.stderr}")
 
+    def test_android17_build_mutable_spoof_fields_and_pm_hook_smali_compile(self) -> None:
+        """Verify A17 Build / Build$VERSION spoof fields lose ACC_FINAL (so ART API 37
+        allows Field.set in UrInstrumentationHook.setPropValue) and UrPackageManagerHook
+        with PIXEL_2026_* compiles cleanly to DEX via smali.jar.
+        """
+        import shutil
+        from src.core import framework_mods as fm
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        pm_hook = (
+            REPO_ROOT
+            / "bin"
+            / "wukong_toolbox"
+            / "framework"
+            / "com"
+            / "ur"
+            / "manager"
+            / "UrPackageManagerHook.smali"
+        )
+        self.assertTrue(smali_jar.is_file())
+        self.assertTrue(pm_hook.is_file())
+
+        pm_txt = pm_hook.read_text(encoding="utf-8")
+        self.assertIn("com.google.android.feature.PIXEL_2026_EXPERIENCE", pm_txt)
+        self.assertIn("com.google.android.feature.PIXEL_2026_MIDYEAR_EXPERIENCE", pm_txt)
+
+        build_fields = ("BRAND", "MANUFACTURER", "DEVICE", "PRODUCT", "MODEL", "FINGERPRINT", "ID", "TAGS", "TYPE")
+
+        # 1. Synthetic unit check + _find_smali_relpath must ignore non-android/os/Build.smali
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = Path(tmp) / "framework_unpacked"
+            decoy = fw / "smali_classes" / "miui" / "os" / "Build.smali"
+            decoy.parent.mkdir(parents=True, exist_ok=True)
+            decoy.write_text(".class public Lmiui/os/Build;\n.field public static final MODEL:Ljava/lang/String;\n", encoding="utf-8")
+
+            real_b = fw / "smali_classes3" / "android" / "os" / "Build.smali"
+            real_b.parent.mkdir(parents=True, exist_ok=True)
+            real_b.write_text(
+                ".class public Landroid/os/Build;\n"
+                ".super Ljava/lang/Object;\n"
+                ".field public static final whitelist BOARD:Ljava/lang/String;\n"
+                ".field public static final whitelist BRAND:Ljava/lang/String;\n"
+                ".field public static final whitelist MODEL:Ljava/lang/String;\n"
+                ".field public static final whitelist FINGERPRINT:Ljava/lang/String;\n",
+                encoding="utf-8",
+            )
+            found = fm._find_smali_relpath(str(fw), "android/os/Build.smali")
+            self.assertEqual(Path(found).resolve(), real_b.resolve())
+            self.assertTrue(fm._patch_build_mutable_spoof_fields_wukong(found, build_fields))
+            # Idempotent on second call
+            self.assertFalse(fm._patch_build_mutable_spoof_fields_wukong(found, build_fields))
+            patched_txt = real_b.read_text(encoding="utf-8")
+            self.assertIn(".field public static whitelist BRAND:Ljava/lang/String;", patched_txt)
+            self.assertIn(".field public static whitelist MODEL:Ljava/lang/String;", patched_txt)
+            self.assertIn(".field public static whitelist FINGERPRINT:Ljava/lang/String;", patched_txt)
+            self.assertIn(".field public static final whitelist BOARD:Ljava/lang/String;", patched_txt)
+
+            # Assemble UrPackageManagerHook.smali to DEX
+            pm_dir = Path(tmp) / "pm_smali" / "com" / "ur" / "manager"
+            pm_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pm_hook, pm_dir / "UrPackageManagerHook.smali")
+            if shutil.which("java"):
+                out_pm_dex = Path(tmp) / "pm_hook.dex"
+                p_pm = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(Path(tmp) / "pm_smali"), "-o", str(out_pm_dex), "--api", "33"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p_pm.returncode, 0, f"UrPackageManagerHook smali failed:\n{p_pm.stderr}")
+
+        # 2. Real frameworkA17 Build.smali + Build$VERSION.smali verification + DEX compilation
+        a17_build = REPO_ROOT.parent / "frameworkA17" / "framework_unpacked" / "smali_classes3" / "android" / "os" / "Build.smali"
+        a17_ver = REPO_ROOT.parent / "frameworkA17" / "framework_unpacked" / "smali_classes3" / "android" / "os" / "Build$VERSION.smali"
+        if not (a17_build.is_file() and a17_ver.is_file()):
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cls = Path(tmp) / "smali_classes3"
+            dst_b = cls / "android" / "os" / "Build.smali"
+            dst_v = cls / "android" / "os" / "Build$VERSION.smali"
+            dst_b.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(a17_build, dst_b)
+            shutil.copy2(a17_ver, dst_v)
+
+            self.assertTrue(fm._patch_build_mutable_spoof_fields_wukong(str(dst_b), build_fields))
+            self.assertTrue(fm._patch_build_mutable_spoof_fields_wukong(str(dst_v), ("SECURITY_PATCH",)))
+
+            b_txt = dst_b.read_text(encoding="utf-8")
+            for fname in build_fields:
+                self.assertIn(f".field public static whitelist {fname}:Ljava/lang/String;", b_txt)
+                self.assertNotIn(f".field public static final whitelist {fname}:Ljava/lang/String;", b_txt)
+            self.assertIn(".field public static final whitelist BOARD:Ljava/lang/String;", b_txt)
+
+            v_txt = dst_v.read_text(encoding="utf-8")
+            self.assertIn(".field public static whitelist SECURITY_PATCH:Ljava/lang/String;", v_txt)
+            self.assertNotIn(".field public static final whitelist SECURITY_PATCH:Ljava/lang/String;", v_txt)
+            self.assertIn(".field public static final whitelist SDK_INT:I", v_txt)
+
+            if shutil.which("java"):
+                out_dex = Path(tmp) / "build_a17.dex"
+                proc = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(cls), "-o", str(out_dex), "--api", "33"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"A17 Build smali failed:\n{proc.stderr}")
+                self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
+
 
 if __name__ == "__main__":
     unittest.main()
