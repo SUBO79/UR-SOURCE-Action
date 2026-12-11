@@ -13,3 +13,4 @@
 - [x] T11: Add DEX 64K overflow (`Unsigned short value out of range`) recovery in `framework_mods.py` using `bin/redivision/redivision.jar` + clean framework mod retry and unit tests
 - [x] T12: Add granular `mod_overrides` input in `build.yml` (`workflow_dispatch` + `workflow_call`) and allowlisted `scripts/apply_mod_overrides.py` + unit tests for Framework, APK, and System per-mod overrides
 - [x] T13: Fix Android 17 (API 37) Google Photos / app spoofing in `wukong_toolbox` by stripping `final` from spoofed `android/os/Build` & `Build$VERSION` fields (`framework_mods.py`) and adding `PIXEL_2026_*` disable features in `UrPackageManagerHook.smali` + real `smali.jar` DEX tests
+- [x] T14: Fix Android 17 APK mods in `apk_mods.py` — detect helper-delegated `MiDFUtils` `/data/system/mcd/df` writers in Joyose A17 (`w.smali`) and support `KeyguardTimeoutDropDownPreference.smali` (register-agnostic `oled -> lcd`) in Settings A17 + real `smali.jar` DEX tests

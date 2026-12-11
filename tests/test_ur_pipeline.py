@@ -1629,6 +1629,73 @@ class TestUrPipeline(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"A17 Build smali failed:\n{proc.stderr}")
                 self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
 
+    def test_android17_joyose_midf_and_settings_timeout_smali_compile(self) -> None:
+        """Verify A17 Joyose MiDFUtils helper-delegated /data/system/mcd/df writers (h & i)
+        and A17 Settings KeyguardTimeoutDropDownPreference (oled -> lcd) patch cleanly
+        and compile to DEX via smali.jar.
+        """
+        import shutil
+        from src.core import apk_mods
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        self.assertTrue(smali_jar.is_file())
+
+        a17_joyose_w = (
+            REPO_ROOT.parent / "Joyose_A17_apk_src" / "smali" / "classes" / "com" / "xiaomi" / "joyose" / "utils" / "w.smali"
+        )
+        a17_timeout = (
+            REPO_ROOT.parent / "Settings_A17_apk_src" / "smali" / "classes2" / "com" / "android" / "settings" / "KeyguardTimeoutDropDownPreference.smali"
+        )
+
+        # 1. Joyose A17 MiDFUtils (both h(Context,String,F,I)V and i(Context,String,I,I)V)
+        if a17_joyose_w.is_file():
+            with tempfile.TemporaryDirectory() as tmp:
+                j_cls = Path(tmp) / "Joyose_apk_src" / "smali" / "classes"
+                dst_w = j_cls / "com" / "xiaomi" / "joyose" / "utils" / "w.smali"
+                dst_w.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(a17_joyose_w, dst_w)
+
+                patched_n = apk_mods._patch_joyose_midf_utils(str(Path(tmp) / "Joyose_apk_src"))
+                self.assertEqual(patched_n, 2, "Expected both MiDFUtils writer methods h & i patched on A17")
+                # Idempotent on second call
+                self.assertEqual(apk_mods._patch_joyose_midf_utils(str(Path(tmp) / "Joyose_apk_src")), 0)
+
+                w_txt = dst_w.read_text(encoding="utf-8")
+                self.assertEqual(w_txt.count("ForceMaxFps;->isForceMaxFps"), 2)
+
+                if shutil.which("java"):
+                    out_j_dex = Path(tmp) / "joyose_midf_a17.dex"
+                    pj = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", str(j_cls), "-o", str(out_j_dex), "--api", "33"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(pj.returncode, 0, f"Joyose A17 MiDFUtils smali failed:\n{pj.stderr}")
+                    self.assertTrue(out_j_dex.is_file() and out_j_dex.stat().st_size > 0)
+
+        # 2. Settings A17 KeyguardTimeoutDropDownPreference (oled -> lcd)
+        if a17_timeout.is_file():
+            with tempfile.TemporaryDirectory() as tmp:
+                s_cls = Path(tmp) / "Settings_apk_src" / "smali" / "classes2"
+                dst_t = s_cls / "com" / "android" / "settings" / "KeyguardTimeoutDropDownPreference.smali"
+                dst_t.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(a17_timeout, dst_t)
+
+                apk_mods._handle_screen_never_timeout(tmp, None)
+                t_txt = dst_t.read_text(encoding="utf-8")
+                self.assertIn('const-string/jumbo v1, "lcd"', t_txt)
+                self.assertNotIn('const-string/jumbo v1, "oled"', t_txt)
+
+                if shutil.which("java"):
+                    out_s_dex = Path(tmp) / "settings_timeout_a17.dex"
+                    ps = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", str(s_cls), "-o", str(out_s_dex), "--api", "33"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(ps.returncode, 0, f"Settings A17 timeout smali failed:\n{ps.stderr}")
+                    self.assertTrue(out_s_dex.is_file() and out_s_dex.stat().st_size > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

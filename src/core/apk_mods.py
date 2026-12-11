@@ -4324,39 +4324,46 @@ def _handle_my_account_banner(work_dir: str, settings) -> None:
 
 
 def _handle_screen_never_timeout(work_dir: str, settings) -> None:
-    """Patch KeyguardTimeoutListPreference.smali to switch from OLED to LCD mode.
-    
-    This handler finds "KeyguardTimeoutListPreference.smali" in Settings_apk_src,
-    locates the line 'const-string/jumbo p2, "oled"' and changes it to
-    'const-string/jumbo p2, "lcd"' to use KeyguardTimeoutListPreference
-    suitable for LCD screens (screen never timeout).
-    
+    """Patch KeyguardTimeoutListPreference / KeyguardTimeoutDropDownPreference (oled -> lcd).
+
+    Locates ``KeyguardTimeoutListPreference.smali`` (A15/A16) and/or
+    ``KeyguardTimeoutDropDownPreference.smali`` (A17) in ``Settings_apk_src`` and
+    rewrites ``const-string[/jumbo] <reg>, "oled"`` -> ``"lcd"`` so OLED screens
+    expose the "Never" screen timeout option.
+
     Args:
         work_dir: Working directory containing the project
         settings: Settings object (unused but required by handler signature)
     """
     import glob
-    
+
     SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
-    
-    print("\n[INFO] Đang sửa KeyguardTimeoutListPreference.smali (oled -> lcd)...")
-    
+    target_names = (
+        "KeyguardTimeoutListPreference.smali",
+        "KeyguardTimeoutDropDownPreference.smali",
+    )
+
+    print("\n[INFO] Đang sửa KeyguardTimeout*Preference.smali (oled -> lcd)...")
+
     settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
     if not os.path.isdir(settings_src_dir):
         print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
         return
-    
-    # Find KeyguardTimeoutListPreference.smali
-    pattern = os.path.join(settings_src_dir, "**", "KeyguardTimeoutListPreference.smali")
-    smali_files = sorted(glob.glob(pattern, recursive=True))
-    
+
+    smali_files: list[str] = []
+    for fname in target_names:
+        pattern = os.path.join(settings_src_dir, "**", fname)
+        smali_files.extend(sorted(glob.glob(pattern, recursive=True)))
+
     if not smali_files:
-        print(f"\n[ERROR] Không tìm thấy file KeyguardTimeoutListPreference.smali trong {settings_src_dir}")
+        print(
+            f"\n[ERROR] Không tìm thấy file {' hoặc '.join(target_names)} "
+            f"trong {settings_src_dir}"
+        )
         return
-    
-    old_string = 'const-string/jumbo p2, "oled"'
-    new_string = 'const-string/jumbo p2, "lcd"'
-    
+
+    oled_pat = re.compile(r'(const-string(?:/jumbo)?[ \t]+[vp]\d+,[ \t]*)"oled"')
+
     total_replaced = 0
     for smali_file in smali_files:
         try:
@@ -4365,21 +4372,20 @@ def _handle_screen_never_timeout(work_dir: str, settings) -> None:
         except Exception as exc:
             print(f"\n[ERROR] Lỗi khi đọc {smali_file}: {exc}")
             continue
-        
-        if old_string not in content:
-            print(f"\n[WARN] Không tìm thấy '{old_string}' trong {smali_file}, bỏ qua")
+
+        new_content, replaced_count = oled_pat.subn(r'\1"lcd"', content)
+        if replaced_count == 0:
+            print(f"\n[WARN] Không tìm thấy const-string \"oled\" trong {smali_file}, bỏ qua")
             continue
-        
+
         try:
-            new_content = content.replace(old_string, new_string)
             with open(smali_file, 'w', encoding='utf-8', errors='ignore') as f:
                 f.write(new_content)
-            replaced_count = content.count(old_string)
             total_replaced += replaced_count
             print(f"\n[OK] Đã sửa {replaced_count} dòng trong {os.path.basename(smali_file)}")
         except Exception as exc:
             print(f"\n[ERROR] Lỗi khi ghi {smali_file}: {exc}")
-    
+
     print(f"\n[INFO] Tổng số dòng đã sửa: {total_replaced}")
 
 
@@ -5870,6 +5876,20 @@ def _patch_joyose_midf_utils(apk_src_dir: str) -> int:
         "    :cond_ur_maxfps_skip"
     )
 
+    # On A17 Joyose, MiDFUtils extracted writing "/data/system/mcd/df" into a private static
+    # helper method (e.g. w;->g(Ljava/lang/String;)V) called by both h(..., FI)V and i(..., II)V.
+    cls_match = re.search(r"^\.class[^\n]*\s(L[^;\s]+;)", content, re.MULTILINE)
+    cls_desc = cls_match.group(1) if cls_match else ""
+    df_helper_calls: list[str] = []
+    if cls_desc:
+        helper_pat = re.compile(
+            r"\.method[ \t]+[^\n]*\bstatic[ \t]+(\w+)\(Ljava/lang/String;\)V\b.*?\.end method",
+            re.DOTALL,
+        )
+        for hm in helper_pat.finditer(content):
+            if "/data/system/mcd/df" in hm.group(0):
+                df_helper_calls.append(f"{cls_desc}->{hm.group(1)}(Ljava/lang/String;)V")
+
     method_pat = re.compile(
         r"(\.method[ \t]+public[ \t]+static[ \t]+\w+\(Landroid/content/Context;Ljava/lang/String;[FI]I\)V\b.*?\.end method)",
         re.DOTALL,
@@ -5879,7 +5899,8 @@ def _patch_joyose_midf_utils(apk_src_dir: str) -> int:
     def _repl(match: re.Match) -> str:
         nonlocal patched_count
         block = match.group(1)
-        if "/data/system/mcd/df" not in block:
+        writes_df = ("/data/system/mcd/df" in block) or any(call in block for call in df_helper_calls)
+        if not writes_df:
             return block
         new_block, changed = _inject_joyose_guard_into_method(block, guard)
         if changed:
