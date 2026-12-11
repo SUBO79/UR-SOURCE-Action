@@ -213,8 +213,10 @@ jobs:
               assets+=("App_OS2_15.zip")
             elif echo "$INPUT_URL" | grep -qi "OS3"; then
               assets+=("App_OS3_15.zip" "App_OS3_16.zip")
+            elif echo "$INPUT_URL" | grep -qi "OS4"; then
+              assets+=("App_OS4_17.zip")
             else
-              assets+=("App_OS2_15.zip" "App_OS3_15.zip" "App_OS3_16.zip")
+              assets+=("App_OS2_15.zip" "App_OS3_15.zip" "App_OS3_16.zip" "App_OS4_17.zip")
             fi
           fi
 

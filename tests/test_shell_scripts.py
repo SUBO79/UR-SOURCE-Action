@@ -117,6 +117,7 @@ class TestRepoAndShellScripts(unittest.TestCase):
         self.assertIn("easimon/maximize-build-space@master", workflow)
         self.assertIn("openjdk-17-jdk-headless", workflow)
         self.assertIn("gh release download assets-v1", workflow)
+        self.assertIn("App_OS4_17.zip", workflow)
         self.assertIn("mod_overrides:", workflow)
         self.assertIn("scripts/apply_mod_overrides.py", workflow)
         self.assertIn("--break-system-packages", workflow)
