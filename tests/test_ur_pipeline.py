@@ -1443,6 +1443,7 @@ class TestUrPipeline(unittest.TestCase):
         """Verify enable_cts/enable_gemini patches A17 PowerKeyRule.onMiuiLongPress(Object, J)V
         and _patch_androidkeystore_spi_wukong preserves move-result-object, compiling cleanly to DEX.
         """
+        import re
         import shutil
         from src.core import framework_mods as fm
 
@@ -1526,6 +1527,7 @@ class TestUrPipeline(unittest.TestCase):
         allows Field.set in UrInstrumentationHook.setPropValue) and UrPackageManagerHook
         with PIXEL_2026_* compiles cleanly to DEX via smali.jar.
         """
+        import re
         import shutil
         from src.core import framework_mods as fm
 
@@ -1695,6 +1697,76 @@ class TestUrPipeline(unittest.TestCase):
                     )
                     self.assertEqual(ps.returncode, 0, f"Settings A17 timeout smali failed:\n{ps.stderr}")
                     self.assertTrue(out_s_dex.is_file() and out_s_dex.stat().st_size > 0)
+
+    def test_accessibility_manager_service_addclient_trampoline_outside_catchall(self) -> None:
+        """Verify _patch_accessibility_manager_service_wukong_a15 routes addClient()
+        return-wide through a trampoline placed AFTER .catchall (outside synchronized
+        try/catch so ART never hits VerifyError on mLock v0), compiling cleanly on both
+        K60_OS3_A15 and frameworkA17.
+        """
+        import re
+        import shutil
+        from src.core import framework_mods as fm
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        self.assertTrue(smali_jar.is_file())
+
+        candidates = [
+            (
+                "K60_OS3_A15",
+                REPO_ROOT.parent / "K60_OS3_A15" / "framework" / "services_unpacked" / "smali_classes"
+                / "com" / "android" / "server" / "accessibility" / "AccessibilityManagerService.smali",
+                "v4",
+                3,
+            ),
+            (
+                "frameworkA17",
+                REPO_ROOT.parent / "frameworkA17" / "services_unpacked" / "smali_classes"
+                / "com" / "android" / "server" / "accessibility" / "AccessibilityManagerService.smali",
+                "v9",
+                1,
+            ),
+        ]
+
+        for label, src_file, exp_reg, exp_gotos in candidates:
+            if not src_file.is_file():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                cls = Path(tmp) / "smali_classes"
+                dst = cls / "com" / "android" / "server" / "accessibility" / "AccessibilityManagerService.smali"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst)
+
+                self.assertTrue(fm._patch_accessibility_manager_service_wukong_a15(str(dst)), label)
+                # Idempotent on second call
+                self.assertFalse(fm._patch_accessibility_manager_service_wukong_a15(str(dst)), label)
+
+                txt = dst.read_text(encoding="utf-8")
+                m = re.search(
+                    r"\.method public addClient\(Landroid/view/accessibility/IAccessibilityManagerClient;I\)J.*?\.end method",
+                    txt,
+                    re.S,
+                )
+                self.assertIsNotNone(m, label)
+                body = m.group(0)
+                self.assertEqual(body.count(f"goto/16 :ur_a11y_ret_{exp_reg}"), exp_gotos, label)
+                self.assertIn(f":ur_a11y_ret_{exp_reg}", body, label)
+                # Trampoline label definition MUST appear AFTER the last .catchall directive in addClient()
+                last_catch = body.rfind(".catchall")
+                tramp_pos = body.find(f"\n    :ur_a11y_ret_{exp_reg}\n")
+                self.assertGreater(tramp_pos, last_catch, f"{label}: trampoline must be outside .catchall")
+                self.assertIn("UrHmaPolicyBridge;->maybeSpoofAccessibilityState(IJ)J", body[tramp_pos:], label)
+                self.assertNotIn("UrHmaPolicyBridge;->maybeSpoofAccessibilityState", body[:tramp_pos], label)
+
+                if shutil.which("java"):
+                    out_dex = Path(tmp) / f"ams_{label}.dex"
+                    proc = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", str(cls), "-o", str(out_dex), "--api", "33"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"{label} AMS smali failed:\n{proc.stderr}")
+                    self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, label)
 
 
 if __name__ == "__main__":

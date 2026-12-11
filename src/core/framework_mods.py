@@ -3334,25 +3334,43 @@ def _patch_accessibility_manager_service_wukong_a15(file_path):
             new_lines.append(lines[i])
             i += 1
             add_count = 0
+            ret_regs_order = []
+            ret_indent = "    "
             while i < len(lines) and not lines[i].strip().startswith(".end method"):
                 cur = lines[i].strip()
                 m_ret = _re.match(r"^return-wide v(\d+)$", cur)
                 if m_ret:
                     v_lo = int(m_ret.group(1))
-                    v_hi = v_lo + 1
-                    v_uid = 0 if v_lo >= 1 else v_lo + 2
                     indent = _re.match(r"^(\s*)", lines[i]).group(1)
-                    new_lines.append(f"{indent}invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I\n\n")
-                    new_lines.append(f"{indent}move-result v{v_uid}\n\n")
-                    new_lines.append(f"{indent}invoke-static {{v{v_uid}, v{v_lo}, v{v_hi}}}, Lcom/ur/manager/UrHmaPolicyBridge;->maybeSpoofAccessibilityState(IJ)J\n\n")
-                    new_lines.append(f"{indent}move-result-wide v{v_lo}\n\n")
-                    new_lines.append(lines[i])
+                    ret_indent = indent or ret_indent
+                    if v_lo not in ret_regs_order:
+                        ret_regs_order.append(v_lo)
+                    # Jump out of any enclosing synchronized/.catchall block so ART verifier
+                    # never sees a throwing call after monitor-exit or clobbers mLock (v0 on A15).
+                    new_lines.append(f"{indent}goto/16 :ur_a11y_ret_v{v_lo}\n")
                     add_count += 1
                     i += 1
                     continue
                 new_lines.append(lines[i])
                 i += 1
             if add_count > 0:
+                for v_lo in ret_regs_order:
+                    v_hi = v_lo + 1
+                    new_lines.append(f"\n{ret_indent}:ur_a11y_ret_v{v_lo}\n")
+                    if v_hi <= 15:
+                        v_uid = 0 if v_lo >= 1 else 2
+                        new_lines.append(f"{ret_indent}invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I\n\n")
+                        new_lines.append(f"{ret_indent}move-result v{v_uid}\n\n")
+                        new_lines.append(f"{ret_indent}invoke-static {{v{v_uid}, v{v_lo}, v{v_hi}}}, Lcom/ur/manager/UrHmaPolicyBridge;->maybeSpoofAccessibilityState(IJ)J\n\n")
+                        new_lines.append(f"{ret_indent}move-result-wide v{v_lo}\n\n")
+                        new_lines.append(f"{ret_indent}return-wide v{v_lo}\n")
+                    else:
+                        new_lines.append(f"{ret_indent}move-wide/from16 v0, v{v_lo}\n\n")
+                        new_lines.append(f"{ret_indent}invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I\n\n")
+                        new_lines.append(f"{ret_indent}move-result v2\n\n")
+                        new_lines.append(f"{ret_indent}invoke-static {{v2, v0, v1}}, Lcom/ur/manager/UrHmaPolicyBridge;->maybeSpoofAccessibilityState(IJ)J\n\n")
+                        new_lines.append(f"{ret_indent}move-result-wide v0\n\n")
+                        new_lines.append(f"{ret_indent}return-wide v0\n")
                 patched_add_client = True
             if i < len(lines):
                 new_lines.append(lines[i])
