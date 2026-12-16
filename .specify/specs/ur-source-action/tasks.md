@@ -16,3 +16,4 @@
 - [x] T14: Fix Android 17 APK mods in `apk_mods.py` — detect helper-delegated `MiDFUtils` `/data/system/mcd/df` writers in Joyose A17 (`w.smali`) and support `KeyguardTimeoutDropDownPreference.smali` (register-agnostic `oled -> lcd`) in Settings A17 + real `smali.jar` DEX tests
 - [x] T15: Package and upload `App_OS4_17.zip` (`bin/App/OS4_17`) to GitHub Release `assets-v1` and wire `OS4` asset download in `build.yml`
 - [x] T16: Fix `AccessibilityManagerService.addClient()` ART `VerifyError` on Android 15 (and A16/A17) by routing `return-wide` via `goto/16 :ur_a11y_ret_vX` trampoline placed outside `.catchall` / `monitor-exit` in `_patch_accessibility_manager_service_wukong_a15()` + real `smali.jar` tests on `K60_OS3_A15` and `frameworkA17`
+- [x] T17: Package and upload `App_OS1_14.zip` (`bin/App/OS1_14`) to GitHub Release `assets-v1` and wire `OS1` asset download in `build.yml`
