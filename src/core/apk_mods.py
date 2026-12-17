@@ -309,11 +309,14 @@ def _handle_fix_notification_powerkeeper(work_dir, settings=None):
 
 
 # Relative class paths taken from patch_systemui in bin/patcher.sh
+# Includes both OS2/OS3/OS4 paths and OS1 (Android 14) notification package paths.
 _UR_SYSTEMUI_CLASSES = (
     "com/android/systemui/statusbar/notification/utils/NotificationUtil.smali",
+    "com/android/systemui/statusbar/notification/NotificationUtil.smali",
     "com/android/systemui/MiuiOperatorCustomizedPolicy.smali",
     "com/miui/systemui/notification/MiuiBaseNotifUtil.smali",
     "com/miui/systemui/notification/NotificationSettingsManager.smali",
+    "com/android/systemui/statusbar/notification/NotificationSettingsManager.smali",
     "com/android/systemui/statusbar/policy/MiuiCarrierTextController.smali",
     "com/android/systemui/statusbar/pipeline/mobile/ui/viewmodel/"
     "MiuiCellularIconVM$special$$inlined$combine$1$3.smali",
@@ -1009,13 +1012,15 @@ def _handle_fix_earlier_notification(work_dir: str, settings) -> None:
         if fold_coordinator_ok:
             print("\n[OK] Đã patch FoldCoordinator.attach")
     
-    # Find MiuiBaseNotifUtil.smali
+    # Find MiuiBaseNotifUtil.smali (OS2/3/4) or fallback to NotificationUtil.smali (OS1/A14)
     miui_base_notif_util_file = _find_smali(apk_src_dir, "MiuiBaseNotifUtil.smali")
     if not miui_base_notif_util_file:
-        print("\n[WARN] Không tìm thấy MiuiBaseNotifUtil.smali")
+        miui_base_notif_util_file = _find_smali(apk_src_dir, "NotificationUtil.smali")
+    if not miui_base_notif_util_file:
+        print("\n[WARN] Không tìm thấy MiuiBaseNotifUtil.smali hoặc NotificationUtil.smali")
         miui_base_notif_ok = False
     else:
-        # Patch MiuiBaseNotifUtil.shouldSuppressFold()Z
+        # Patch shouldSuppressFold()Z
         miui_base_notif_ok = _replace_method_body(
             miui_base_notif_util_file,
             r"\.method\s+public\s+static\s+shouldSuppressFold\(\)Z",
@@ -1030,7 +1035,7 @@ def _handle_fix_earlier_notification(work_dir: str, settings) -> None:
             ],
         )
         if miui_base_notif_ok:
-            print("\n[OK] Đã patch MiuiBaseNotifUtil.shouldSuppressFold()Z")
+            print(f"\n[OK] Đã patch {os.path.basename(miui_base_notif_util_file)}: shouldSuppressFold()Z")
     
     # Copy ForceMaxFps.smali from app_root/bin/maxfps/ with SystemUI package descriptor
     _stage_systemui_force_max_fps(apk_src_dir)
@@ -3608,7 +3613,6 @@ def _patch_powerkeeper_application_zk_context(file_path: str) -> bool:
     """
     import re as _re
 
-    target_field = ".field private static c:Landroid/content/Context;"
     new_field = ".field public static zkContext:Landroid/content/Context;"
     marker_field = "zkContext:Landroid/content/Context;"
 
@@ -3625,17 +3629,23 @@ def _patch_powerkeeper_application_zk_context(file_path: str) -> bool:
         )
         return True
 
-    if target_field not in content:
+    field_match = _re.search(
+        r"^[ \t]*\.field[ \t]+private[ \t]+static[ \t]+\w+:Landroid/content/Context;[ \t]*$",
+        content,
+        _re.MULTILINE,
+    )
+    if field_match is None:
         print(
-            f"\n[WARN] Không tìm thấy '{target_field}' trong "
+            f"\n[WARN] Không tìm thấy '.field private static <name>:Landroid/content/Context;' trong "
             f"{os.path.basename(file_path)} - bỏ qua patch zkContext"
         )
         return False
 
-    new_content = content.replace(
-        target_field,
-        f"{target_field}\n{new_field}",
-        1,
+    matched_line = field_match.group(0)
+    new_content = (
+        content[: field_match.end()]
+        + f"\n{new_field}"
+        + content[field_match.end() :]
     )
 
     try:
@@ -3646,7 +3656,7 @@ def _patch_powerkeeper_application_zk_context(file_path: str) -> bool:
         return False
 
     print(
-        f"\n[OK] Đã thêm '{new_field}' dưới '{target_field}' trong "
+        f"\n[OK] Đã thêm '{new_field}' dưới '{matched_line.strip()}' trong "
         f"{os.path.basename(file_path)}"
     )
     return True
@@ -3730,14 +3740,15 @@ def _patch_powerkeeper_application_oncreate(file_path: str) -> bool:
     method_body = content[method_start:method_end]
 
     # --- Step 1: inject sput-object right below the invoke-super call ---
+    # Supports both Landroid/app/Application; (A15/A16/A17) and Lmiuix/app/Application; (A14/OS1).
     super_pattern = _re.compile(
-        r"^[ \t]*" + _re.escape(super_invoke) + r"[ \t]*$",
+        r"^[ \t]*invoke-super \{p0\}, L(?:android/app|miuix/app)/Application;->onCreate\(\)V[ \t]*$",
         _re.MULTILINE,
     )
     super_match = super_pattern.search(method_body)
     if super_match is None:
         print(
-            f"\n[WARN] Không tìm thấy dòng '{super_invoke}' trong onCreate()V của "
+            f"\n[WARN] Không tìm thấy dòng '{super_invoke}' (hoặc Lmiuix/app/Application;) trong onCreate()V của "
             f"{os.path.basename(file_path)} - bỏ qua patch onCreate()V"
         )
         return False
@@ -3920,17 +3931,62 @@ def _handle_google_services_default(work_dir: str, settings) -> None:
         print(f"\n[ERROR] Lỗi khi patch Utils.smali: {exc}")
 
 
+def _patch_miui_version_card_layout(target_file: str) -> bool:
+    """Resize @id/miui_logo_view to 300dp x 300dp in-place without overwriting
+    the ROM's native update-button layout (OS1 A14 uses RelativeLayout +
+    Widget.Button.Primary, whereas OS2/OS3/OS4 use HyperCardView +
+    MyCardView.Border).
+    """
+    with open(target_file, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    def _update_imageview(match: re.Match) -> str:
+        tag = match.group(0)
+        tag = re.sub(
+            r'\bandroid:layout_width="[^"]*"',
+            'android:layout_width="300dp"',
+            tag,
+            count=1,
+        )
+        tag = re.sub(
+            r'\bandroid:layout_height="[^"]*"',
+            'android:layout_height="300dp"',
+            tag,
+            count=1,
+        )
+        tag = re.sub(
+            r'\r?\n[ \t]*android:layout_marginTop="[^"]*"(?=[ \t]*(?:\r?\n|/>))',
+            "",
+            tag,
+        )
+        tag = re.sub(r'[ \t]+android:layout_marginTop="[^"]*"', "", tag)
+        return tag
+
+    new_content, count = re.subn(
+        r'<ImageView\b[^>]*\bandroid:id="@\+?id/miui_logo_view"[^>]*/>',
+        _update_imageview,
+        content,
+        count=1,
+        flags=re.DOTALL,
+    )
+    if count == 0:
+        return False
+    if new_content != content:
+        with open(target_file, "w", encoding="utf-8", newline="") as f:
+            f.write(new_content)
+    return True
+
+
 def _handle_replace_logo_hyperur(work_dir: str, settings) -> None:
     """Replace logo files from bin/logo into Settings_apk_src.
     
-    This handler copies logo files from bin/logo directory structure into
-    the Settings APK source:
+    This handler copies logo drawables from bin/logo into Settings APK source
+    and patches ``layout/miui_version_card.xml`` in-place so the HyperUR logo
+    size (300dp x 300dp) is applied without clobbering OS-specific layout
+    resources (e.g., OS1 Android 14 lacks HyperCardView / @style/MyCardView.Border):
         - drawable/        -> <settings_src>/resources/package_1/res/drawable/
         - drawable-night/  -> <settings_src>/resources/package_1/res/drawable-night/
-        - layout/          -> <settings_src>/resources/package_1/res/layout/
-    
-    Each file in bin/logo is copied to overwrite the matching file name
-    in the corresponding target directory within Settings source.
+        - layout/          -> in-place patch of @id/miui_logo_view in miui_version_card.xml
     
     Args:
         work_dir: Working directory containing the project
@@ -3983,6 +4039,19 @@ def _handle_replace_logo_hyperur(work_dir: str, settings) -> None:
                     missing_count += 1
                     continue
                 
+                norm_rel = rel_path.replace("\\", "/")
+                if norm_rel == "layout/miui_version_card.xml":
+                    try:
+                        if _patch_miui_version_card_layout(target_file):
+                            replaced_count += 1
+                            print(f"\n[OK] Đã patch in-place {rel_path} (@id/miui_logo_view -> 300dp) -> {target_file}")
+                        else:
+                            print(f"\n[WARN] Không tìm thấy @id/miui_logo_view trong {target_file}, bỏ qua để tránh lỗi tài nguyên")
+                            skipped_count += 1
+                    except Exception as exc:
+                        print(f"\n[ERROR] Lỗi khi patch {rel_path} -> {target_file}: {exc}")
+                    continue
+
                 try:
                     shutil.copy2(logo_file, target_file)
                     replaced_count += 1

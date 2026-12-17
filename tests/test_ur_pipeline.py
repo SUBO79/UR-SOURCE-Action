@@ -1768,6 +1768,270 @@ class TestUrPipeline(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, f"{label} AMS smali failed:\n{proc.stderr}")
                     self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, label)
 
+    def test_wukong_a14_keystore_patches_and_assembles(self) -> None:
+        import shutil
+        from src.core import framework_mods as fm
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        a14_fw = REPO_ROOT.parent / "frameworkA14" / "framework_unpacked" / "smali_classes3" / "android" / "security"
+        with tempfile.TemporaryDirectory() as tmp:
+            cls = Path(tmp) / "smali"
+            sec_dir = cls / "android" / "security"
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            ksl = sec_dir / "KeyStoreSecurityLevel.smali"
+            ks2 = sec_dir / "KeyStore2.smali"
+            if (a14_fw / "KeyStoreSecurityLevel.smali").is_file() and (a14_fw / "KeyStore2.smali").is_file():
+                shutil.copy2(a14_fw / "KeyStoreSecurityLevel.smali", ksl)
+                shutil.copy2(a14_fw / "KeyStore2.smali", ks2)
+            else:
+                ksl.write_text(
+                    ".class public Landroid/security/KeyStoreSecurityLevel;\n"
+                    ".super Ljava/lang/Object;\n"
+                    ".field private final blacklist mSecurityLevel:Landroid/system/keystore2/IKeystoreSecurityLevel;\n"
+                    ".method public constructor blacklist <init>(Landroid/system/keystore2/IKeystoreSecurityLevel;)V\n"
+                    "    .registers 3\n"
+                    "    invoke-direct {p0}, Ljava/lang/Object;-><init>()V\n"
+                    "    return-void\n"
+                    ".end method\n"
+                    ".method public blacklist generateKey(Landroid/system/keystore2/KeyDescriptor;Landroid/system/keystore2/KeyDescriptor;Ljava/util/Collection;I[B)Landroid/system/keystore2/KeyMetadata;\n"
+                    "    .registers 14\n"
+                    "    new-instance v7, Landroid/security/KeyStoreSecurityLevel$$ExternalSyntheticLambda1;\n"
+                    "    const/4 v0, 0x0\n"
+                    "    return-object v0\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+                ks2.write_text(
+                    ".class public Landroid/security/KeyStore2;\n"
+                    ".super Ljava/lang/Object;\n"
+                    ".method static synthetic blacklist lambda$getSecurityLevel$6(ILandroid/system/keystore2/IKeystoreService;)Landroid/security/KeyStoreSecurityLevel;\n"
+                    "    .registers 4\n"
+                    "    new-instance v0, Landroid/security/KeyStoreSecurityLevel;\n"
+                    "    const/4 v1, 0x0\n"
+                    "    invoke-direct {v0, v1}, Landroid/security/KeyStoreSecurityLevel;-><init>(Landroid/system/keystore2/IKeystoreSecurityLevel;)V\n"
+                    "    return-object v0\n"
+                    ".end method\n"
+                    ".method public blacklist deleteKey(Landroid/system/keystore2/KeyDescriptor;)V\n"
+                    "    .registers 3\n"
+                    "    new-instance v0, Landroid/security/KeyStore2$$ExternalSyntheticLambda1;\n"
+                    "    return-void\n"
+                    ".end method\n"
+                    ".method public blacklist getKeyEntry(Landroid/system/keystore2/KeyDescriptor;)Landroid/system/keystore2/KeyEntryResponse;\n"
+                    "    .registers 3\n"
+                    "    new-instance v0, Landroid/security/KeyStore2$$ExternalSyntheticLambda4;\n"
+                    "    const/4 v0, 0x0\n"
+                    "    return-object v0\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+
+            self.assertTrue(fm._patch_keystore_security_level_wukong_a15(str(ksl)))
+            self.assertTrue(fm._patch_keystore2_wukong_a15(str(ks2)))
+            self.assertIn("UrFrameworkBridge;->maybeGenerateKey", ksl.read_text(encoding="utf-8"))
+            self.assertIn("UrFrameworkBridge;->deleteKey", ks2.read_text(encoding="utf-8"))
+            self.assertIn("UrFrameworkBridge;->preGetKeyEntry", ks2.read_text(encoding="utf-8"))
+            self.assertIn("UrFrameworkBridge;->postGetKeyEntry", ks2.read_text(encoding="utf-8"))
+
+            if shutil.which("java") and smali_jar.is_file():
+                out_dex = Path(tmp) / "ks_a14.dex"
+                proc = subprocess.run(
+                    ["java", "-jar", str(smali_jar), "a", str(cls), "-o", str(out_dex), "--api", "34"],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode != 3221226505:
+                    self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                    self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
+
+    def test_a14_systemui_notif_and_powerkeeper_thermal_manager(self) -> None:
+        import shutil
+        from src.core import apk_mods as am
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # 1. SystemUI OS1/A14 paths (NotificationUtil + NotificationSettingsManager + FoldCoordinator)
+            sui_cls = work / "MiuiSystemUI_apk_src" / "smali" / "classes"
+            nu = sui_cls / "com/android/systemui/statusbar/notification/NotificationUtil.smali"
+            nsm = sui_cls / "com/android/systemui/statusbar/notification/NotificationSettingsManager.smali"
+            fc = sui_cls / "com/android/systemui/statusbar/notification/collection/coordinator/FoldCoordinator.smali"
+            for p in (nu, nsm, fc):
+                p.parent.mkdir(parents=True, exist_ok=True)
+            a14_sui = REPO_ROOT.parent / "MiuiSystemUI_A14_apk_src" / "smali" / "classes"
+            if (a14_sui / "com/android/systemui/statusbar/notification/NotificationUtil.smali").is_file():
+                shutil.copy2(a14_sui / "com/android/systemui/statusbar/notification/NotificationUtil.smali", nu)
+                shutil.copy2(a14_sui / "com/android/systemui/statusbar/notification/NotificationSettingsManager.smali", nsm)
+                shutil.copy2(a14_sui / "com/android/systemui/statusbar/notification/collection/coordinator/FoldCoordinator.smali", fc)
+            else:
+                nu.write_text(
+                    ".class public Lcom/android/systemui/statusbar/notification/NotificationUtil;\n"
+                    ".super Ljava/lang/Object;\n"
+                    ".method public static shouldSuppressFold()Z\n"
+                    "    .registers 1\n"
+                    "    sget-boolean v0, Lcom/miui/utils/configs/MiuiConfigs;->IS_INTERNATIONAL_BUILD:Z\n"
+                    "    return v0\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+                nsm.write_text(
+                    ".class public Lcom/android/systemui/statusbar/notification/NotificationSettingsManager;\n"
+                    ".super Ljava/lang/Object;\n"
+                    ".method public init()V\n"
+                    "    .registers 2\n"
+                    "    sget-boolean v0, Lcom/miui/utils/configs/MiuiConfigs;->IS_INTERNATIONAL_BUILD:Z\n"
+                    "    return-void\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+                fc.write_text(
+                    ".class public Lcom/android/systemui/statusbar/notification/collection/coordinator/FoldCoordinator;\n"
+                    ".super Ljava/lang/Object;\n"
+                    ".method public final attach(Ljava/lang/Object;)V\n"
+                    "    .registers 2\n"
+                    "    return-void\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+
+            am._handle_fix_notification_systemui(str(work), None)
+            am._handle_fix_earlier_notification(str(work), None)
+            self.assertIn("Lmiui/hyperur/Build;->IS_UR_BUILD:Z", nsm.read_text(encoding="utf-8"))
+            self.assertIn("const/4 v0, 0x1", nu.read_text(encoding="utf-8"))
+            self.assertTrue((sui_cls / "miui/hyperur/Build.smali").is_file())
+
+            # 2. PowerKeeper A14 PowerKeeperApplication (field `a` + Lmiuix/app/Application;)
+            pk_cls = work / "PowerKeeper_apk_src" / "smali" / "classes"
+            pka = pk_cls / "com/miui/powerkeeper/PowerKeeperApplication.smali"
+            pka.parent.mkdir(parents=True, exist_ok=True)
+            a14_pka = REPO_ROOT.parent / "PowerKeeper_A14_apk_src/smali/classes/com/miui/powerkeeper/PowerKeeperApplication.smali"
+            if a14_pka.is_file():
+                shutil.copy2(a14_pka, pka)
+            else:
+                pka.write_text(
+                    ".class public Lcom/miui/powerkeeper/PowerKeeperApplication;\n"
+                    ".super Lmiuix/app/Application;\n"
+                    ".field private static a:Landroid/content/Context;\n"
+                    ".method public onCreate()V\n"
+                    "    .locals 2\n"
+                    "    invoke-super {p0}, Lmiuix/app/Application;->onCreate()V\n"
+                    "    return-void\n"
+                    ".end method\n",
+                    encoding="utf-8",
+                )
+
+            am._handle_thermal_manager(str(work), None)
+            pka_txt = pka.read_text(encoding="utf-8")
+            self.assertIn(".field public static zkContext:Landroid/content/Context;", pka_txt)
+            self.assertIn("sput-object p0, Lcom/miui/powerkeeper/PowerKeeperApplication;->zkContext:Landroid/content/Context;", pka_txt)
+            self.assertIn("Lcom/thermalzk/ThermalHook;->init()V", pka_txt)
+
+            if shutil.which("java") and smali_jar.is_file():
+                for label, sdir in (("sui_a14", sui_cls), ("pk_a14", pk_cls)):
+                    out_dex = Path(tmp) / f"{label}.dex"
+                    proc = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", str(sdir), "-o", str(out_dex), "--api", "34"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode != 3221226505:
+                        self.assertEqual(proc.returncode, 0, f"{label}:\n{proc.stderr or proc.stdout}")
+                        self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0)
+
+    def test_replace_logo_hyperur_patches_miui_version_card_in_place_a14_to_a17(self) -> None:
+        """Verify _handle_replace_logo_hyperur patches @id/miui_logo_view in-place
+        instead of overwriting layout/miui_version_card.xml with OS2/OS3 HyperCardView
+        markup that breaks APKEditor on Android 14 (missing @style/MyCardView.Border).
+        """
+        import shutil
+        import xml.etree.ElementTree as ET
+        from src.core import apk_mods as am
+
+        a14_fallback_xml = (
+            "<?xml version='1.0' encoding='utf-8' ?>\n"
+            '<RelativeLayout android:layout_width="fill_parent"\n'
+            '                android:layout_height="@dimen/my_device_os_logo_area_height" xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            '  <ImageView android:id="@id/miui_logo_view"\n'
+            '             android:layout_width="@dimen/my_device_os_logo_width"\n'
+            '             android:layout_height="@dimen/my_device_os_logo_height"\n'
+            '             android:layout_marginTop="@dimen/my_device_os_logo_margin_top"\n'
+            '             android:scaleType="fitXY"\n'
+            '             android:layout_centerHorizontal="true"\n'
+            '             android:alpha="0.0" />\n'
+            '  <RelativeLayout android:id="@id/update_hint">\n'
+            '    <TextView android:id="@id/update_hint_text" style="@style/Widget.Button.Primary" />\n'
+            '  </RelativeLayout>\n'
+            '</RelativeLayout>\n'
+        )
+        os3_fallback_xml = (
+            "<?xml version='1.0' encoding='utf-8' ?>\n"
+            '<RelativeLayout android:layout_width="fill_parent"\n'
+            '                android:layout_height="@dimen/my_device_os_logo_area_height" xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            '  <ImageView android:id="@id/miui_logo_view"\n'
+            '             android:layout_width="@dimen/my_device_os_logo_width"\n'
+            '             android:layout_height="@dimen/my_device_os_logo_height"\n'
+            '             android:layout_marginTop="@dimen/my_device_os_logo_margin_top"\n'
+            '             android:scaleType="fitXY"\n'
+            '             android:layout_centerHorizontal="true"\n'
+            '             android:alpha="0.0" />\n'
+            '  <miuix.cardview.HyperCardView android:id="@id/update_hint_text" style="@style/MyCardView.Border" />\n'
+            '</RelativeLayout>\n'
+        )
+
+        android_ns = "{http://schemas.android.com/apk/res/android}"
+        cases = [
+            ("Settings_A14_apk_src", a14_fallback_xml, "@style/Widget.Button.Primary", "@style/MyCardView.Border"),
+            ("Settings_A15_apk_src", os3_fallback_xml, "@style/MyCardView.Border", None),
+            ("Settings_A16_apk_src", os3_fallback_xml, "@style/MyCardView.Border", None),
+            ("Settings_A17_apk_src", os3_fallback_xml, "@style/MyCardView.Border", None),
+        ]
+
+        for folder_name, fallback_xml, must_contain, must_not_contain in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                res_dir = work / "Settings_apk_src" / "resources" / "package_1" / "res"
+                for sub in ("drawable", "drawable-night", "layout"):
+                    (res_dir / sub).mkdir(parents=True, exist_ok=True)
+                (res_dir / "drawable" / "xiaomi_os_logo.xml").write_text("<vector/>", encoding="utf-8")
+                (res_dir / "drawable-night" / "xiaomi_os_logo.xml").write_text("<vector/>", encoding="utf-8")
+
+                dst_card = res_dir / "layout" / "miui_version_card.xml"
+                real_card = REPO_ROOT.parent / folder_name / "resources" / "package_1" / "res" / "layout" / "miui_version_card.xml"
+                if real_card.is_file():
+                    shutil.copy2(real_card, dst_card)
+                else:
+                    dst_card.write_text(fallback_xml, encoding="utf-8")
+
+                am._handle_replace_logo_hyperur(str(work), None)
+                patched_once = dst_card.read_text(encoding="utf-8")
+
+                # Second run must be idempotent
+                am._handle_replace_logo_hyperur(str(work), None)
+                patched_twice = dst_card.read_text(encoding="utf-8")
+                self.assertEqual(patched_once, patched_twice, folder_name)
+
+                # Well-formed XML with @id/miui_logo_view resized to 300dp x 300dp and no layout_marginTop
+                root = ET.fromstring(patched_once)
+                logo_views = [
+                    el for el in root.iter("ImageView")
+                    if el.attrib.get(f"{android_ns}id") == "@id/miui_logo_view"
+                ]
+                self.assertEqual(len(logo_views), 1, folder_name)
+                iv = logo_views[0]
+                self.assertEqual(iv.attrib.get(f"{android_ns}layout_width"), "300dp", folder_name)
+                self.assertEqual(iv.attrib.get(f"{android_ns}layout_height"), "300dp", folder_name)
+                self.assertNotIn(f"{android_ns}layout_marginTop", iv.attrib, folder_name)
+
+                self.assertIn(must_contain, patched_once, folder_name)
+                if must_not_contain:
+                    self.assertNotIn(must_not_contain, patched_once, folder_name)
+
+                # Drawables were still replaced from bin/logo
+                self.assertEqual(
+                    (res_dir / "drawable" / "xiaomi_os_logo.xml").read_bytes(),
+                    (REPO_ROOT / "bin" / "logo" / "drawable" / "xiaomi_os_logo.xml").read_bytes(),
+                    folder_name,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2733,7 +2733,11 @@ def _patch_keystore_security_level_wukong_a15(file_path):
             i += 1
             while i < len(lines) and not lines[i].strip().startswith(".end method"):
                 cur = lines[i].strip()
-                if not patched_gen and cur == "invoke-static {}, Landroid/os/StrictMode;->noteDiskWrite()V":
+                is_gen_anchor = (
+                    cur == "invoke-static {}, Landroid/os/StrictMode;->noteDiskWrite()V"
+                    or bool(_re.match(r"^new-instance v\d+, Landroid/security/KeyStoreSecurityLevel\$\$ExternalSyntheticLambda", cur))
+                )
+                if not patched_gen and is_gen_anchor:
                     indent = _re.match(r"^(\s*)", lines[i]).group(1)
                     new_lines.append(f"{indent}move-object v0, p1\n\n")
                     new_lines.append(f"{indent}move-object v1, p2\n\n")
@@ -2814,7 +2818,11 @@ def _patch_keystore2_wukong_a15(file_path):
             i += 1
             while i < len(lines) and not lines[i].strip().startswith(".end method"):
                 cur = lines[i].strip()
-                if not patched_delete and cur == "invoke-static {}, Landroid/os/StrictMode;->noteDiskWrite()V":
+                is_del_anchor = (
+                    cur == "invoke-static {}, Landroid/os/StrictMode;->noteDiskWrite()V"
+                    or bool(_re.match(r"^new-instance v\d+, Landroid/security/KeyStore2\$\$ExternalSyntheticLambda", cur))
+                )
+                if not patched_delete and is_del_anchor:
                     indent = _re.match(r"^(\s*)", lines[i]).group(1)
                     new_lines.append(f"{indent}invoke-static {{p1}}, Lcom/ur/manager/UrFrameworkBridge;->deleteKey(Landroid/system/keystore2/KeyDescriptor;)Z\n\n")
                     new_lines.append(f"{indent}move-result v0\n\n")
@@ -2837,7 +2845,11 @@ def _patch_keystore2_wukong_a15(file_path):
             i += 1
             while i < len(lines) and not lines[i].strip().startswith(".end method"):
                 cur = lines[i].strip()
-                if not patched_pre_get and cur == "invoke-static {}, Landroid/os/StrictMode;->noteDiskRead()V":
+                is_get_anchor = (
+                    cur == "invoke-static {}, Landroid/os/StrictMode;->noteDiskRead()V"
+                    or bool(_re.match(r"^new-instance v\d+, Landroid/security/KeyStore2\$\$ExternalSyntheticLambda", cur))
+                )
+                if not patched_pre_get and is_get_anchor:
                     indent = _re.match(r"^(\s*)", lines[i]).group(1)
                     new_lines.append(f"{indent}invoke-static {{p1}}, Lcom/ur/manager/UrFrameworkBridge;->preGetKeyEntry(Landroid/system/keystore2/KeyDescriptor;)Landroid/system/keystore2/KeyEntryResponse;\n\n")
                     new_lines.append(f"{indent}move-result-object v0\n\n")
