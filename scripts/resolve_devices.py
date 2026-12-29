@@ -13,12 +13,16 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+_device_json_cache: dict[str, dict[str, Any] | None] = {}
+_device_json_cache_lock = threading.Lock()
 
 HYPEROS_FANS_URLS = (
     "https://data.hyperos.fans/devices/{device}.json",
@@ -119,21 +123,29 @@ def parse_device_file(path: Path, filter_devices: str = "") -> list[dict[str, st
         model = tokens[0].strip().lower()
         if allow_set and model not in allow_set:
             continue
-        android_major: str | None = None
+        androids: list[str] = []
         region = "CHINA"
-        for tok in tokens[1:]:
-            and_m = normalize_android_major(tok)
-            if and_m and android_major is None:
-                android_major = and_m
+        for raw_tok in tokens[1:]:
+            for tok in raw_tok.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                and_m = normalize_android_major(tok)
+                if and_m:
+                    if and_m not in androids:
+                        androids.append(and_m)
+                    continue
+                low = tok.lower()
+                if low in REGION_ALIASES:
+                    region = REGION_ALIASES[low]
+
+        targets: list[str | None] = list(androids) if androids else [None]
+        for android_major in targets:
+            key = (model, android_major, region)
+            if key in seen:
                 continue
-            low = tok.strip().lower()
-            if low in REGION_ALIASES:
-                region = REGION_ALIASES[low]
-        key = (model, android_major, region)
-        if key in seen:
-            continue
-        seen.add(key)
-        entries.append({"model": model, "android": android_major, "region": region})
+            seen.add(key)
+            entries.append({"model": model, "android": android_major, "region": region})
     return entries
 
 
@@ -142,7 +154,13 @@ def state_key(model: str, android_major: str | None, region: str) -> str:
 
 
 def fetch_device_json(codename: str) -> dict[str, Any] | None:
-    safe_dev = urllib.parse.quote(codename.lower(), safe="")
+    cache_key = codename.lower()
+    with _device_json_cache_lock:
+        if cache_key in _device_json_cache:
+            return _device_json_cache[cache_key]
+
+    safe_dev = urllib.parse.quote(cache_key, safe="")
+    result: dict[str, Any] | None = None
     for tmpl in HYPEROS_FANS_URLS:
         url = tmpl.format(device=safe_dev)
         req = urllib.request.Request(url, headers={"User-Agent": "UR-SOURCE-Action-Batch/1.0"})
@@ -150,13 +168,17 @@ def fetch_device_json(codename: str) -> dict[str, Any] | None:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(data, dict) and data.get("branches"):
-                return data
+                result = data
+                break
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 continue
         except Exception:
             continue
-    return None
+
+    with _device_json_cache_lock:
+        _device_json_cache[cache_key] = result
+    return result
 
 
 def resolve_latest_rom(

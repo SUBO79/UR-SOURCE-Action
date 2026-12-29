@@ -19,6 +19,74 @@ class TestResolveDevices(unittest.TestCase):
             filtered = rd.parse_device_file(p, filter_devices="fuxi, dada")
             self.assertEqual([e["model"] for e in filtered], ["fuxi", "dada"])
 
+    def test_parse_device_file_supports_multiple_androids_per_line(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "device.txt"
+            p.write_text(
+                "pudding 16 15\n"
+                "fuxi 16,15 global\n"
+                "cupid 15\n"
+                "pudding 16\n",
+                encoding="utf-8",
+            )
+            entries = rd.parse_device_file(p)
+            self.assertEqual(
+                entries,
+                [
+                    {"model": "pudding", "android": "16", "region": "CHINA"},
+                    {"model": "pudding", "android": "15", "region": "CHINA"},
+                    {"model": "fuxi", "android": "16", "region": "GLOBAL"},
+                    {"model": "fuxi", "android": "15", "region": "GLOBAL"},
+                    {"model": "cupid", "android": "15", "region": "CHINA"},
+                ],
+            )
+
+            filtered = rd.parse_device_file(p, filter_devices="pudding")
+            self.assertEqual(
+                filtered,
+                [
+                    {"model": "pudding", "android": "16", "region": "CHINA"},
+                    {"model": "pudding", "android": "15", "region": "CHINA"},
+                ],
+            )
+
+    def test_multi_android_build_matrix_and_state_tracking(self) -> None:
+        entries = [
+            {"model": "fuxi", "android": "16", "region": "CHINA"},
+            {"model": "fuxi", "android": "15", "region": "CHINA"},
+        ]
+
+        def fake_resolver(model, android_major=None, region="CHINA"):
+            ver = "OS3.0.310.0.WMCCNXM" if android_major == "16" else "OS2.0.210.0.VMCCNXM"
+            return {
+                "model": model,
+                "android": android_major or "16",
+                "region": region,
+                "version": ver,
+                "url": f"https://example/{model}_{android_major}.zip",
+            }
+
+        # Already built A16, so only A15 should be queued
+        state = {
+            rd.state_key("fuxi", "16", "CHINA"): {"version": "OS3.0.310.0.WMCCNXM"},
+        }
+        res = rd.build_matrix(entries, state, force=False, limit=0, resolver=fake_resolver)
+        self.assertEqual(len(res["matrix"]), 1)
+        self.assertEqual(res["matrix"][0]["android"], "15")
+        self.assertEqual(res["matrix"][0]["version"], "OS2.0.210.0.VMCCNXM")
+
+        # Force queues both A16 and A15 and records them independently
+        res_all = rd.build_matrix(entries, state, force=True, limit=0, resolver=fake_resolver)
+        self.assertEqual(len(res_all["matrix"]), 2)
+        jobs = [
+            {"name": "Build fuxi (OS3.0.310.0.WMCCNXM) / build", "conclusion": "success"},
+            {"name": "Build fuxi (OS2.0.210.0.VMCCNXM) / build", "conclusion": "success"},
+        ]
+        out = rd.record_successful_jobs(res_all["matrix"], jobs, {})
+        self.assertEqual(len(out["succeeded"]), 2)
+        self.assertEqual(out["state"][rd.state_key("fuxi", "16", "CHINA")]["version"], "OS3.0.310.0.WMCCNXM")
+        self.assertEqual(out["state"][rd.state_key("fuxi", "15", "CHINA")]["version"], "OS2.0.210.0.VMCCNXM")
+
     def test_resolve_latest_rom_numeric_sort_and_android_filter(self) -> None:
         fake_data = {
             "branches": [
