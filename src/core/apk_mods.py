@@ -4621,6 +4621,68 @@ def _handle_settings_glass(work_dir: str, settings) -> None:
         print("\n[WARN] Không tìm thấy miuix/recyclerview/card/CardItemDecoration.smali")
 
 
+def _resolve_dual_signal_bundle() -> str | None:
+    """Locate ``bin/dual_signal`` across known project root candidates."""
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], "bin", "dual_signal"))
+    _here = os.path.abspath(__file__)
+    base = os.path.dirname(_here)
+    for _ in range(3):
+        candidates.append(os.path.join(base, "bin", "dual_signal"))
+        base = os.path.dirname(base)
+    return next((p for p in candidates if os.path.isdir(p)), None)
+
+
+def _handle_dual_signal(work_dir: str, settings) -> None:
+    """Install HyperOS Dual SIM Signal (2-row signal bars) into MiuiSystemUI_apk_src.
+
+    Applies the 7 DEX hooks from ``bin/dual_signal/patch.py`` and stages
+    ``com/mod/dualsignal/*.smali`` into a dedicated ``smali/classes<N+1>`` dex dir.
+    Controlled at runtime by ``Settings.System.dual_signal_enable`` (default 1).
+    Safely skips older/unsupported SystemUI layouts (e.g. OS1 A14 / OS2 A15) without
+    mutating any files.
+    """
+    import importlib.util
+
+    SYSUI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    print("\n[INFO] Đang cài đặt DualSignal (2 hàng cột sóng SIM) cho MiuiSystemUI...")
+
+    bundle_root = _resolve_dual_signal_bundle()
+    if bundle_root is None:
+        print("\n[ERROR] Không tìm thấy thư mục bin/dual_signal - hủy patch")
+        return
+
+    patch_script = os.path.join(bundle_root, "patch.py")
+    payload_dir = os.path.join(bundle_root, "smali")
+    if not os.path.isfile(patch_script) or not os.path.isdir(payload_dir):
+        print("\n[ERROR] Thiếu patch.py hoặc smali trong bin/dual_signal - hủy patch")
+        return
+
+    sysui_src_dir = os.path.join(work_dir, SYSUI_SRC_DIR_NAME)
+    if not os.path.isdir(sysui_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {sysui_src_dir}. Hãy chạy export + decompile trước")
+        return
+
+    spec = importlib.util.spec_from_file_location("_ur_dual_signal_patch", patch_script)
+    if spec is None or spec.loader is None:
+        print(f"\n[ERROR] Không thể nạp {patch_script}")
+        return
+    ds_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ds_mod)
+
+    try:
+        res = ds_mod.patch(Path(sysui_src_dir), Path(payload_dir))
+        print(
+            f"\n[OK] DualSignal hoàn tất: files={res.get('files', 0)}, "
+            f"hooks={res.get('hooks', 0)}, payload_root={res.get('payload_root', '')}"
+        )
+    except ds_mod.UnsupportedLayout as exc:
+        print(f"\n[SKIP] DualSignal không hỗ trợ layout SystemUI bản ROM này ({exc})")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi cài DualSignal: {exc}")
+
+
 def _handle_screen_never_timeout(work_dir: str, settings) -> None:
     """Patch KeyguardTimeoutListPreference / KeyguardTimeoutDropDownPreference (oled -> lcd).
 
@@ -5260,6 +5322,7 @@ SYSTEMUI_MOD_KEYS: tuple[str, ...] = (
     "clock_seconds",
     "fix_notification_systemui",
     "max_fps",
+    "dual_signal",
 )
 
 SETTINGS_MOD_KEYS: tuple[str, ...] = (
@@ -5764,6 +5827,7 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "clock_seconds",
     "fix_notification_systemui",
     "max_fps",
+    "dual_signal",
     "unlock_smart_fps",
     "replace_logo_hyperur",
     "screen_never_timeout",
@@ -5786,6 +5850,7 @@ _SYSTEMUI_HANDLERS: dict[str, str] = {
     "clock_seconds": "_handle_clock_seconds",
     "fix_notification_systemui": "_handle_fix_notification_systemui",
     "max_fps": "_handle_max_fps_systemui",
+    "dual_signal": "_handle_dual_signal",
 }
 
 _SETTINGS_HANDLERS: dict[str, str] = {

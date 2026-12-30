@@ -35,6 +35,7 @@ ALLOWED_MOD_KEYS: frozenset[str] = frozenset({
     "clock_seconds",
     "fix_notification_systemui",
     "max_fps",
+    "dual_signal",
     "replace_logo_hyperur",
     "screen_never_timeout",
     "google_show_up",

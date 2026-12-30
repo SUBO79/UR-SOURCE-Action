@@ -361,8 +361,8 @@ class TestUrPipeline(unittest.TestCase):
         try:
             mod = importlib.import_module("src.core.apk_mods")
             importlib.reload(mod)
-            self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 5)
-            self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 6)
+            self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 6)
+            self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 7)
             self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 7)
             self.assertEqual(len(mod.JOYOSE_MOD_KEYS), 1)
             self.assertEqual(len(mod.PROVISION_MOD_KEYS), 1)
@@ -370,8 +370,8 @@ class TestUrPipeline(unittest.TestCase):
             builtins.__import__ = real_import
 
         cfg = load_apk_mod_config(repo_root=REPO_ROOT)
-        self.assertEqual(len(cfg["systemui"]), 5)
-        self.assertEqual(len(cfg["settings"]), 6)
+        self.assertEqual(len(cfg["systemui"]), 6)
+        self.assertEqual(len(cfg["settings"]), 7)
         self.assertEqual(len(cfg["powerkeeper"]), 7)
         self.assertEqual(cfg["joyose"], ["max_fps"])
         self.assertEqual(len(cfg["provision"]), 1)
@@ -2116,6 +2116,95 @@ class TestUrPipeline(unittest.TestCase):
                         self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, folder_name)
 
         self.assertGreaterEqual(tested, 1, "Expected at least one real Settings_*_apk_src directory")
+
+    def test_dual_signal_real_a16_a17_and_a15_safe_skip(self) -> None:
+        """Verify _handle_dual_signal patches real MiuiSystemUI A16 & A17 idempotently,
+        assembles to DEX via smali.jar, and safely skips unsupported A15 layout without
+        modifying any files.
+        """
+        import shutil
+        from src.core import apk_mods as am
+
+        self.assertIn("dual_signal", am.SYSTEMUI_MOD_KEYS)
+        self.assertIn("dual_signal", am._SYSTEMUI_HANDLERS)
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        target_rels = (
+            "com/android/systemui/statusbar/connectivity/MobileSignalController.smali",
+            "com/android/systemui/statusbar/connectivity/NetworkControllerImpl.smali",
+            "com/android/systemui/statusbar/pipeline/mobile/ui/binder/MiuiMobileIconBinder.smali",
+            "com/android/systemui/statusbar/pipeline/mobile/ui/binder/MiuiMobileIconBinder$bind$1$1$1$1.smali",
+            "com/android/systemui/statusbar/pipeline/shared/ui/view/ModernStatusBarView.smali",
+        )
+
+        # 1. A16 & A17 must patch cleanly and assemble to DEX
+        for folder_name in ("MiuiSystemUI_16_apk_src", "MiuiSystemUI_17_apk_src"):
+            real_root = REPO_ROOT.parent / folder_name
+            if not real_root.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                s_src = work / "MiuiSystemUI_apk_src"
+                (s_src / "smali" / "classes").mkdir(parents=True, exist_ok=True)
+                (s_src / "smali" / "classes3").mkdir(parents=True, exist_ok=True)
+                copied: list[Path] = []
+                for rel in target_rels:
+                    hits = [p for p in (real_root / "smali").glob(f"*/{rel}") if p.is_file()]
+                    self.assertEqual(len(hits), 1, f"{folder_name}: {rel}")
+                    dst = s_src / hits[0].relative_to(real_root)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(hits[0], dst)
+                    copied.append(dst)
+
+                am._handle_dual_signal(str(work), None)
+                pass1 = {p: p.read_text(encoding="utf-8") for p in copied}
+                # Second run must be idempotent
+                am._handle_dual_signal(str(work), None)
+                pass2 = {p: p.read_text(encoding="utf-8") for p in copied}
+                self.assertEqual(pass1, pass2, folder_name)
+
+                helper_dir = s_src / "smali" / "classes4" / "com/mod/dualsignal"
+                self.assertTrue((helper_dir / "DualSignal.smali").is_file(), folder_name)
+                for p in copied:
+                    self.assertIn("Lcom/mod/dualsignal/DualSignal;", pass1[p], f"{folder_name}: {p.name}")
+
+                if shutil.which("java") and smali_jar.is_file():
+                    stage = Path(tmp) / "dex_stage"
+                    stage.mkdir()
+                    for p in copied:
+                        shutil.copy2(p, stage / p.name)
+                    for hf in helper_dir.glob("*.smali"):
+                        shutil.copy2(hf, stage / hf.name)
+                    out_dex = Path(tmp) / f"{folder_name}_ds.dex"
+                    proc = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", str(stage), "-o", str(out_dex), "--api", "35"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode != 3221226505:
+                        self.assertEqual(proc.returncode, 0, f"{folder_name}:\n{proc.stderr or proc.stdout}")
+                        self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, folder_name)
+
+        # 2. A15 unsupported signature must skip safely with zero file modifications
+        a15_root = REPO_ROOT.parent / "MiuiSystemUI_15_apk_src"
+        if a15_root.is_dir():
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                s_src = work / "MiuiSystemUI_apk_src"
+                (s_src / "smali" / "classes").mkdir(parents=True, exist_ok=True)
+                copied_a15: list[Path] = []
+                for rel in target_rels:
+                    hits = [p for p in (a15_root / "smali").glob(f"*/{rel}") if p.is_file()]
+                    self.assertEqual(len(hits), 1, f"A15: {rel}")
+                    dst = s_src / hits[0].relative_to(a15_root)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(hits[0], dst)
+                    copied_a15.append(dst)
+                before = {p: p.read_bytes() for p in copied_a15}
+                am._handle_dual_signal(str(work), None)
+                after = {p: p.read_bytes() for p in copied_a15}
+                self.assertEqual(before, after)
+                self.assertFalse(list(s_src.rglob("DualSignal.smali")))
 
 
 if __name__ == "__main__":
