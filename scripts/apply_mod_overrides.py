@@ -41,6 +41,7 @@ ALLOWED_MOD_KEYS: frozenset[str] = frozenset({
     "device_spes_info",
     "my_device_hero_bg",
     "my_account_banner",
+    "settings_glass",
     "thermal_manager",
     "fix_notification_powerkeeper",
     "unlock_smart_fps",

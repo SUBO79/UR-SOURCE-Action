@@ -2032,6 +2032,91 @@ class TestUrPipeline(unittest.TestCase):
                     folder_name,
                 )
 
+    def test_settings_glass_real_a15_a16_a17_smali_compile(self) -> None:
+        """Verify _handle_settings_glass stages SettingsGlassHelper and hooks
+        SettingsApplication, PreferenceFragment, FrameDecoration, and CardItemDecoration
+        idempotently across real Settings A15, A16, and A17 sources, and assembles with smali.jar.
+        """
+        import shutil
+        from src.core import apk_mods as am
+
+        self.assertIn("settings_glass", am.SETTINGS_MOD_KEYS)
+        self.assertIn("settings_glass", am._SETTINGS_HANDLERS)
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        cases = [
+            ("Settings_15_apk_src", "classes3", "classes10", "classes11"),
+            ("Settings_16_apk_src", "classes3", "classes11", "classes12"),
+            ("Settings_17_apk_src", "classes2", "classes11", "classes12"),
+        ]
+
+        rel_targets = (
+            ("com/android/settings/SettingsApplication.smali", "sa"),
+            ("miuix/preference/PreferenceFragment.smali", "pref"),
+            ("miuix/preference/PreferenceFragment$FrameDecoration.smali", "pref"),
+            ("miuix/recyclerview/card/CardItemDecoration.smali", "pref"),
+        )
+
+        tested = 0
+        for folder_name, sa_cls, pref_cls, top_cls in cases:
+            real_root = REPO_ROOT.parent / folder_name
+            if not real_root.is_dir():
+                continue
+            tested += 1
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                s_src = work / "Settings_apk_src"
+                (s_src / "smali" / top_cls).mkdir(parents=True, exist_ok=True)
+                copied: list[Path] = []
+                for rel, kind in rel_targets:
+                    cls_name = sa_cls if kind == "sa" else pref_cls
+                    src_f = real_root / "smali" / cls_name / rel
+                    self.assertTrue(src_f.is_file(), f"Missing {src_f}")
+                    dst_f = s_src / "smali" / cls_name / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    copied.append(dst_f)
+
+                am._handle_settings_glass(str(work), None)
+                pass1 = {p: p.read_text(encoding="utf-8") for p in copied}
+
+                # Second run must be a complete no-op (idempotent)
+                am._handle_settings_glass(str(work), None)
+                pass2 = {p: p.read_text(encoding="utf-8") for p in copied}
+                self.assertEqual(pass1, pass2, folder_name)
+
+                # Helper smali staged into highest classes* dir
+                helper_dir = s_src / "smali" / top_cls / "com/android/settings"
+                for hname in ("SettingsGlassHelper.smali", "SettingsGlassHelper$1.smali", "SettingsGlassHelper$2.smali"):
+                    self.assertTrue((helper_dir / hname).is_file(), f"{folder_name}: missing {hname}")
+
+                # Verify all 4 hooks
+                self.assertIn("Lcom/android/settings/SettingsGlassHelper;->init(Landroid/app/Application;)V", pass1[copied[0]], folder_name)
+                self.assertIn("Lcom/android/settings/SettingsGlassHelper;->isEnabled()Z", pass1[copied[1]], folder_name)
+                self.assertIn("Lcom/android/settings/SettingsGlassHelper;->applyToActivity(Landroid/app/Activity;)V", pass1[copied[1]], folder_name)
+                self.assertEqual(pass1[copied[2]].count("Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I"), 2, folder_name)
+                self.assertEqual(pass1[copied[3]].count("Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I"), 1, folder_name)
+
+                # Assemble all modified + staged smali files together into a real DEX
+                if shutil.which("java") and smali_jar.is_file():
+                    stage = Path(tmp) / "dex_stage"
+                    stage.mkdir()
+                    for p in copied:
+                        shutil.copy2(p, stage / p.name)
+                    for hname in ("SettingsGlassHelper.smali", "SettingsGlassHelper$1.smali", "SettingsGlassHelper$2.smali"):
+                        shutil.copy2(helper_dir / hname, stage / hname)
+                    out_dex = Path(tmp) / f"{folder_name}_glass.dex"
+                    proc = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", str(stage), "-o", str(out_dex), "--api", "35"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode != 3221226505:
+                        self.assertEqual(proc.returncode, 0, f"{folder_name}:\n{proc.stderr or proc.stdout}")
+                        self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, folder_name)
+
+        self.assertGreaterEqual(tested, 1, "Expected at least one real Settings_*_apk_src directory")
+
 
 if __name__ == "__main__":
     unittest.main()

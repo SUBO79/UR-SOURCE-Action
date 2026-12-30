@@ -4392,6 +4392,235 @@ def _handle_my_account_banner(work_dir: str, settings) -> None:
     print(f"\n[OK] Đã patch MiuiSettings$HeaderAdapter.smali ({branch_label} -> KaoriAccountCard)")
 
 
+def _resolve_settings_glass_bundle() -> str | None:
+    """Locate ``bin/settings_glass`` across known project root candidates."""
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], "bin", "settings_glass"))
+    _here = os.path.abspath(__file__)
+    base = os.path.dirname(_here)
+    for _ in range(3):
+        candidates.append(os.path.join(base, "bin", "settings_glass"))
+        base = os.path.dirname(base)
+    return next((p for p in candidates if os.path.isdir(p)), None)
+
+
+def _handle_settings_glass(work_dir: str, settings) -> None:
+    """Install Settings Frosted Glass & Transparency mod (A15/A16/A17 compatible).
+
+    Stages ``com/android/settings/SettingsGlassHelper{,$1,$2}.smali`` into the
+    highest ``smali/classes*`` dex directory and hooks:
+      1. ``SettingsApplication.onCreate()V`` -> ``SettingsGlassHelper.init(this)``
+      2. ``PreferenceFragment.{setWindowBackground|setActionBarOverLayoutBg}()V``
+         -> delegate to ``SettingsGlassHelper.applyToActivity(activity)`` when enabled
+      3. ``PreferenceFragment$FrameDecoration`` & ``CardItemDecoration``
+         -> pass card group color through ``SettingsGlassHelper.adjustCardColor(I)I``
+
+    Controlled at runtime by ``Settings.System`` keys written by UR Manager:
+      - ``hyperur_settings_glass_enabled`` (0 = stock opaque, 1 = frosted glass)
+      - ``hyperur_settings_glass_transparency`` (0..100, default 35)
+    """
+    import re as _re
+
+    SETTINGS_APK_SRC_DIR_NAME = "Settings_apk_src"
+    print("\n[INFO] Đang cài đặt nền kính mờ & độ trong suốt cho Settings...")
+
+    bundle_root = _resolve_settings_glass_bundle()
+    if bundle_root is None:
+        print("\n[ERROR] Không tìm thấy thư mục bin/settings_glass - hủy patch")
+        return
+
+    src_smali_dir = os.path.join(bundle_root, "smali", "com", "android", "settings")
+    helper_files = (
+        "SettingsGlassHelper.smali",
+        "SettingsGlassHelper$1.smali",
+        "SettingsGlassHelper$2.smali",
+    )
+    if not all(os.path.isfile(os.path.join(src_smali_dir, fn)) for fn in helper_files):
+        print("\n[ERROR] Thiếu file SettingsGlassHelper*.smali trong bin/settings_glass - hủy patch")
+        return
+
+    settings_src_dir = os.path.join(work_dir, SETTINGS_APK_SRC_DIR_NAME)
+    smali_root = os.path.join(settings_src_dir, "smali")
+    if not os.path.isdir(settings_src_dir) or not os.path.isdir(smali_root):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {settings_src_dir}. Hãy chạy export + decompile trước")
+        return
+
+    # 1. Remove stale SettingsGlassHelper*.smali across all dex dirs and copy into highest classes*
+    dex_dirs = []
+    for entry in os.listdir(smali_root):
+        full = os.path.join(smali_root, entry)
+        if not os.path.isdir(full) or not entry.startswith("classes"):
+            continue
+        pkg_dir = os.path.join(full, "com", "android", "settings")
+        if os.path.isdir(pkg_dir):
+            for fn in helper_files:
+                stale = os.path.join(pkg_dir, fn)
+                if os.path.isfile(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+        suffix = entry[len("classes"):]
+        order = 1 if suffix == "" else (int(suffix) if suffix.isdigit() else 0)
+        dex_dirs.append((order, entry, full))
+
+    if not dex_dirs:
+        print(f"\n[ERROR] Không tìm thấy thư mục classes* trong {smali_root}")
+        return
+    dex_dirs.sort()
+    _, target_dex_name, target_dex_root = dex_dirs[-1]
+    target_pkg_dir = os.path.join(target_dex_root, "com", "android", "settings")
+    os.makedirs(target_pkg_dir, exist_ok=True)
+    for fn in helper_files:
+        shutil.copy2(os.path.join(src_smali_dir, fn), os.path.join(target_pkg_dir, fn))
+    print(f"\n[OK] Đã chép {len(helper_files)} file SettingsGlassHelper*.smali -> {target_dex_name}")
+
+    def _find_rel_smali(rel_posix: str) -> str | None:
+        rel_parts = rel_posix.split("/")
+        for _, _, dex_root in dex_dirs:
+            cand = os.path.join(dex_root, *rel_parts)
+            if os.path.isfile(cand):
+                return cand
+        return None
+
+    # 2. Hook SettingsApplication.onCreate()V
+    app_path = _find_rel_smali("com/android/settings/SettingsApplication.smali")
+    if app_path:
+        with open(app_path, "r", encoding="utf-8", errors="ignore") as fh:
+            app_txt = fh.read()
+        if "Lcom/android/settings/SettingsGlassHelper;->init(" in app_txt:
+            print("\n[SKIP] SettingsApplication.smali đã được patch settings_glass trước đó")
+        else:
+            def _patch_app_oncreate(m: _re.Match) -> str:
+                body = m.group(2)
+                new_body, cnt = _re.subn(
+                    r"(invoke-super\s+\{p0\},\s+L[^\s;]+;->onCreate\(\)V)",
+                    r"\1\n\n    invoke-static {p0}, Lcom/android/settings/SettingsGlassHelper;->init(Landroid/app/Application;)V",
+                    body,
+                    count=1,
+                )
+                return m.group(1) + (new_body if cnt else body) + m.group(3)
+
+            new_app, app_cnt = _re.subn(
+                r"(\.method\s+public\s+onCreate\(\)V[^\n]*\r?\n)(.*?)(\.end method)",
+                _patch_app_oncreate,
+                app_txt,
+                count=1,
+                flags=_re.DOTALL,
+            )
+            if app_cnt and new_app != app_txt:
+                with open(app_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_app)
+                print("\n[OK] Đã hook SettingsApplication.onCreate() -> SettingsGlassHelper.init()")
+            else:
+                print("\n[WARN] Không tìm thấy invoke-super onCreate() trong SettingsApplication.smali")
+    else:
+        print("\n[WARN] Không tìm thấy SettingsApplication.smali")
+
+    # 3. Hook PreferenceFragment.{setWindowBackground|setActionBarOverLayoutBg}()V
+    pf_path = _find_rel_smali("miuix/preference/PreferenceFragment.smali")
+    if pf_path:
+        with open(pf_path, "r", encoding="utf-8", errors="ignore") as fh:
+            pf_txt = fh.read()
+        if "Lcom/android/settings/SettingsGlassHelper;->isEnabled()Z" in pf_txt:
+            print("\n[SKIP] PreferenceFragment.smali đã được patch settings_glass trước đó")
+        else:
+            pf_patched = False
+
+            def _patch_pf_bg(m: _re.Match) -> str:
+                nonlocal pf_patched
+                body = m.group(2)
+                guard_pat = _re.compile(
+                    r"(invoke-virtual\s+\{(v\d+)\},\s+Landroid/app/Activity;->getWindow\(\)Landroid/view/Window;\s+move-result-object\s+(v\d+))"
+                )
+                m_gw = guard_pat.search(body)
+                if m_gw is None:
+                    return m.group(0)
+                act_reg = m_gw.group(2)
+                tmp_reg = m_gw.group(3)
+                injection = (
+                    "invoke-static {}, Lcom/android/settings/SettingsGlassHelper;->isEnabled()Z\n\n"
+                    f"    move-result {tmp_reg}\n\n"
+                    f"    if-eqz {tmp_reg}, :cond_ur_glass_off\n\n"
+                    f"    invoke-static {{{act_reg}}}, Lcom/android/settings/SettingsGlassHelper;->applyToActivity(Landroid/app/Activity;)V\n\n"
+                    "    return-void\n\n"
+                    "    :cond_ur_glass_off\n    "
+                )
+                new_body = body[:m_gw.start()] + injection + body[m_gw.start():]
+                pf_patched = True
+                return m.group(1) + new_body + m.group(3)
+
+            new_pf = _re.sub(
+                r"(\.method\s+private\s+(?:setWindowBackground|setActionBarOverLayoutBg)\(\)V[^\n]*\r?\n)(.*?)(\.end method)",
+                _patch_pf_bg,
+                pf_txt,
+                count=1,
+                flags=_re.DOTALL,
+            )
+            if pf_patched and new_pf != pf_txt:
+                with open(pf_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_pf)
+                print("\n[OK] Đã hook PreferenceFragment background guard -> SettingsGlassHelper")
+            else:
+                print("\n[WARN] Không tìm thấy setWindowBackground/setActionBarOverLayoutBg trong PreferenceFragment.smali")
+    else:
+        print("\n[WARN] Không tìm thấy miuix/preference/PreferenceFragment.smali")
+
+    # 4. Hook PreferenceFragment$FrameDecoration card group color
+    fd_path = _find_rel_smali("miuix/preference/PreferenceFragment$FrameDecoration.smali")
+    if fd_path:
+        with open(fd_path, "r", encoding="utf-8", errors="ignore") as fh:
+            fd_txt = fh.read()
+        if "Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I" in fd_txt:
+            print("\n[SKIP] PreferenceFragment$FrameDecoration.smali đã được patch settings_glass trước đó")
+        else:
+            new_fd, cd_cnt = _re.subn(
+                r"(invoke-virtual\s+\{v\d+\},\s+Landroid/graphics/drawable/ColorDrawable;->getColor\(\)I\s+move-result\s+(v\d+))"
+                r"(\s+invoke-virtual\s+\{v\d+,\s+\2\},\s+Landroid/graphics/Paint;->setColor\(I\)V)",
+                r"\1\n\n    invoke-static {\2}, Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I\n\n    move-result \2\3",
+                fd_txt,
+            )
+            new_fd, chk_cnt = _re.subn(
+                r"(mCheckableFilterColorNormal:I[\s\S]{0,160}?)"
+                r"(\s+invoke-virtual\s+\{v\d+,\s+(v\d+)\},\s+Landroid/graphics/Paint;->setColor\(I\)V)",
+                r"\1\n\n    invoke-static {\3}, Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I\n\n    move-result \3\2",
+                new_fd,
+                count=1,
+            )
+            if (cd_cnt + chk_cnt) > 0 and new_fd != fd_txt:
+                with open(fd_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_fd)
+                print(f"\n[OK] Đã hook PreferenceFragment$FrameDecoration (card={cd_cnt}, checkable={chk_cnt})")
+            else:
+                print("\n[WARN] Không tìm thấy vị trí vẽ màu card trong PreferenceFragment$FrameDecoration.smali")
+    else:
+        print("\n[WARN] Không tìm thấy miuix/preference/PreferenceFragment$FrameDecoration.smali")
+
+    # 5. Hook CardItemDecoration card group color
+    ci_path = _find_rel_smali("miuix/recyclerview/card/CardItemDecoration.smali")
+    if ci_path:
+        with open(ci_path, "r", encoding="utf-8", errors="ignore") as fh:
+            ci_txt = fh.read()
+        if "Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I" in ci_txt:
+            print("\n[SKIP] CardItemDecoration.smali đã được patch settings_glass trước đó")
+        else:
+            new_ci, ci_cnt = _re.subn(
+                r"(invoke-virtual\s+\{v\d+\},\s+Landroid/graphics/drawable/ColorDrawable;->getColor\(\)I\s+move-result\s+(v\d+))"
+                r"(\s+invoke-virtual\s+\{v\d+,\s+\2\},\s+Landroid/graphics/Paint;->setColor\(I\)V)",
+                r"\1\n\n    invoke-static {\2}, Lcom/android/settings/SettingsGlassHelper;->adjustCardColor(I)I\n\n    move-result \2\3",
+                ci_txt,
+            )
+            if ci_cnt > 0 and new_ci != ci_txt:
+                with open(ci_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_ci)
+                print(f"\n[OK] Đã hook CardItemDecoration (card={ci_cnt})")
+            else:
+                print("\n[WARN] Không tìm thấy vị trí vẽ màu card trong CardItemDecoration.smali")
+    else:
+        print("\n[WARN] Không tìm thấy miuix/recyclerview/card/CardItemDecoration.smali")
+
+
 def _handle_screen_never_timeout(work_dir: str, settings) -> None:
     """Patch KeyguardTimeoutListPreference / KeyguardTimeoutDropDownPreference (oled -> lcd).
 
@@ -5040,6 +5269,7 @@ SETTINGS_MOD_KEYS: tuple[str, ...] = (
     "device_spes_info",
     "my_device_hero_bg",
     "my_account_banner",
+    "settings_glass",
 )
 
 # --- PowerKeeper Extended Mods (A15 + A16 compatible) ---
@@ -5541,6 +5771,7 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "device_spes_info",
     "my_device_hero_bg",
     "my_account_banner",
+    "settings_glass",
     "thermal_manager",
     "fix_notification_powerkeeper",
     "disable_cloud_powerkeeper",
@@ -5564,6 +5795,7 @@ _SETTINGS_HANDLERS: dict[str, str] = {
     "device_spes_info": "_handle_device_spes_info",
     "my_device_hero_bg": "_handle_my_device_hero_bg",
     "my_account_banner": "_handle_my_account_banner",
+    "settings_glass": "_handle_settings_glass",
 }
 
 _POWERKEEPER_HANDLERS: dict[str, str] = {
