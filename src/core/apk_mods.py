@@ -732,6 +732,64 @@ def fix_recompile(output_dir: str) -> None:
             print(f"    Lỗi khi sửa {path}: {exc}")
 
 
+def _run_apkeditor_build_with_redivision(
+    cmd: list[str],
+    apk_name: str,
+    apk_src_dir: str,
+    output_apk: str,
+    work_dir: str,
+    redivision_limit: int = 55000,
+) -> subprocess.CompletedProcess:
+    """Run ``APKEditor.jar b`` and auto-recover from DEX 64K overflow via ``redivision.jar``.
+
+    If smali fails with ``Unsigned short value out of range``, runs
+    ``bin/redivision/redivision.jar <apk_src_dir> <limit>`` to rebalance
+    ``smali/classes*``, deletes stale ``<apk_src_dir>/.cache`` so APKEditor
+    recompiles every redistributed DEX, and retries ``cmd`` once.
+    """
+    result = subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir)
+    if result.returncode == 0:
+        return result
+
+    combined_err = (result.stderr or "") + "\n" + (result.stdout or "")
+    if "Unsigned short value out of range" not in combined_err:
+        return result
+
+    rediv_jar = os.path.join(work_dir, "redivision.jar")
+    if not os.path.isfile(rediv_jar):
+        rediv_jar = os.path.join(cwd_path, "bin", "redivision", "redivision.jar")
+    if not os.path.isfile(rediv_jar):
+        print(f"\n[WARN] Không tìm thấy redivision.jar để xử lý tràn DEX 65535 cho {apk_name}")
+        return result
+
+    print(
+        f"\n[INFO] Phát hiện tràn giới hạn 65535 DEX khi build {apk_name}, "
+        f"đang chạy redivision.jar (limit={redivision_limit}) trên {os.path.basename(apk_src_dir)} và build lại..."
+    )
+    rediv_res = subprocess.run(
+        ["java", "-jar", rediv_jar, apk_src_dir, str(redivision_limit)],
+        capture_output=True,
+        text=True,
+        cwd=work_dir,
+    )
+    if rediv_res.stdout and rediv_res.stdout.strip():
+        print(rediv_res.stdout.strip())
+    if rediv_res.returncode != 0:
+        rerr = (rediv_res.stderr or rediv_res.stdout or "").strip()
+        print(f"\n[WARN] redivision.jar trên {os.path.basename(apk_src_dir)} thất bại: {rerr}")
+        return result
+
+    cache_dir = os.path.join(apk_src_dir, ".cache")
+    if os.path.isdir(cache_dir):
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    if os.path.exists(output_apk):
+        try:
+            os.remove(output_apk)
+        except OSError:
+            pass
+    return subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir)
+
+
 def recompile_miui_systemui(output_dir: str, project_dir: str = None) -> bool:
     """Recompile MiuiSystemUI.apk from decompiled source.
     
@@ -786,34 +844,9 @@ def recompile_miui_systemui(output_dir: str, project_dir: str = None) -> bool:
         ]
         
         print(f"\n[OK] Đang build lại {MIUI_SYSTEM_UI_APK_NAME} từ {apk_src_dir} ...")
-        result = subprocess.run(cmd, capture_output=True, text=True, cwd=output_dir)
-
-        if result.returncode != 0:
-            combined_err = (result.stderr or "") + "\n" + (result.stdout or "")
-            if "Unsigned short value out of range" in combined_err:
-                rediv_jar = os.path.join(output_dir, "redivision.jar")
-                if not os.path.isfile(rediv_jar):
-                    rediv_jar = os.path.join(cwd_path, "bin", "redivision", "redivision.jar")
-                if os.path.isfile(rediv_jar):
-                    print(
-                        f"\n[INFO] Phát hiện tràn giới hạn 65535 DEX khi build {MIUI_SYSTEM_UI_APK_NAME}, "
-                        f"đang chạy redivision.jar trên thư mục giải nén và build lại..."
-                    )
-                    rediv_res = subprocess.run(
-                        ["java", "-jar", rediv_jar, apk_src_dir],
-                        capture_output=True,
-                        text=True,
-                        cwd=output_dir,
-                    )
-                    if rediv_res.stdout and rediv_res.stdout.strip():
-                        print(rediv_res.stdout.strip())
-                    if rediv_res.returncode == 0:
-                        if os.path.exists(output_apk):
-                            os.remove(output_apk)
-                        result = subprocess.run(cmd, capture_output=True, text=True, cwd=output_dir)
-                    else:
-                        rerr = (rediv_res.stderr or rediv_res.stdout or "").strip()
-                        print(f"\n[WARN] redivision.jar trên thư mục giải nén thất bại: {rerr}")
+        result = _run_apkeditor_build_with_redivision(
+            cmd, MIUI_SYSTEM_UI_APK_NAME, apk_src_dir, output_apk, output_dir
+        )
 
         if result.returncode != 0:
             err = (result.stderr or result.stdout or "").strip()
@@ -2418,13 +2451,13 @@ def recompile_powerkeeper_apk(work_dir: str, project_dir: str = None) -> bool:
         ]
 
         print(f"\n[INFO] Đang build lại {POWERKEEPER_APK_NAME} từ {POWERKEEPER_APK_SRC_DIR_NAME}...")
-        result = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=work_dir
+        result = _run_apkeditor_build_with_redivision(
+            cmd, POWERKEEPER_APK_NAME, apk_src_dir, output_apk, work_dir
         )
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            print(f"\n[ERROR] Lỗi khi build lại {POWERKEEPER_APK_NAME}: {err or f'exit code {result.returncode}'}")
+            return False
 
         if not os.path.isfile(output_apk):
             print(f"\n[ERROR] Build lại thất bại: không tạo được file output")
@@ -3418,13 +3451,13 @@ def recompile_setting_apk(work_dir: str, project_dir: str = None) -> bool:
         ]
         
         print(f"\n[INFO] Đang build lại {SETTINGS_APK_NAME} từ {SETTINGS_APK_SRC_DIR_NAME}...")
-        result = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=work_dir
+        result = _run_apkeditor_build_with_redivision(
+            cmd, SETTINGS_APK_NAME, apk_src_dir, output_apk, work_dir
         )
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            print(f"\n[ERROR] Lỗi khi build lại {SETTINGS_APK_NAME}: {err or f'exit code {result.returncode}'}")
+            return False
         
         if not os.path.isfile(output_apk):
             print(f"\n[ERROR] Build lại thất bại: không tạo được file output")
@@ -6260,7 +6293,13 @@ def recompile_joyose_apk(work_dir: str, project_dir: str = None) -> bool:
             output_apk,
         ]
         print(f"\n[INFO] Đang build lại {JOYOSE_APK_NAME} từ {JOYOSE_APK_SRC_DIR_NAME}...")
-        subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=work_dir)
+        result = _run_apkeditor_build_with_redivision(
+            cmd, JOYOSE_APK_NAME, apk_src_dir, output_apk, work_dir
+        )
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            print(f"\n[ERROR] Lỗi khi build lại {JOYOSE_APK_NAME}: {err or f'exit code {result.returncode}'}")
+            return False
 
         if not os.path.isfile(output_apk):
             print("\n[ERROR] Build lại Joyose thất bại: không tạo được file output")
@@ -6844,7 +6883,13 @@ def _recompile_generic_apk(
             "-o",
             output_apk,
         ]
-        subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=work_dir)
+        result = _run_apkeditor_build_with_redivision(
+            cmd, apk_name, apk_src_dir, output_apk, work_dir
+        )
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            print(f"\n[ERROR] Lỗi khi build lại {apk_name}: {err or f'exit code {result.returncode}'}")
+            return False
         if not os.path.isfile(output_apk):
             print(f"\n[ERROR] Build lại {apk_name} thất bại: không tạo được file output")
             return False
@@ -7149,23 +7194,34 @@ def _patch_app_frosted_glass(
                                 # Also locate sibling subclasses of R8 BaseDecoration (e.g. CardItemDecoration)
                                 if bdex and b_desc != "Lmiuix/recyclerview/card/base/BaseDecoration;":
                                     super_needle = f".super {b_desc}".encode("utf-8")
-                                    for r_dir, _, fnames in os.walk(bdex):
-                                        for fn in fnames:
-                                            if not fn.endswith(".smali"):
-                                                continue
-                                            cand_p = os.path.join(r_dir, fn)
-                                            if cand_p in seen_paint:
-                                                continue
-                                            try:
-                                                with open(cand_p, "rb") as bf:
-                                                    hdr = bf.read(256)
-                                                if super_needle in hdr:
-                                                    with open(cand_p, "r", encoding="utf-8", errors="ignore") as tf:
-                                                        cand_txt = tf.read()
-                                                    if "Landroid/graphics/Paint;->setColor(I)V" in cand_txt:
-                                                        _add_paint_target(cand_p)
-                                            except OSError:
-                                                pass
+                                    b_top_pkg = b_desc.strip("L;").split("/")[0]
+                                    search_roots = (
+                                        [
+                                            os.path.join(bdex, d)
+                                            for d in os.listdir(bdex)
+                                            if len(d) <= 2 and os.path.isdir(os.path.join(bdex, d))
+                                        ]
+                                        if len(b_top_pkg) <= 2
+                                        else [bdex]
+                                    )
+                                    for sroot in search_roots:
+                                        for r_dir, _, fnames in os.walk(sroot):
+                                            for fn in fnames:
+                                                if not fn.endswith(".smali"):
+                                                    continue
+                                                cand_p = os.path.join(r_dir, fn)
+                                                if cand_p in seen_paint:
+                                                    continue
+                                                try:
+                                                    with open(cand_p, "rb") as bf:
+                                                        hdr = bf.read(256)
+                                                    if super_needle in hdr:
+                                                        with open(cand_p, "r", encoding="utf-8", errors="ignore") as tf:
+                                                            cand_txt = tf.read()
+                                                        if "Landroid/graphics/Paint;->setColor(I)V" in cand_txt:
+                                                            _add_paint_target(cand_p)
+                                                except OSError:
+                                                    pass
                 break
             if sup_desc.startswith("Ljava/"):
                 break

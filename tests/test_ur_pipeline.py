@@ -2562,6 +2562,70 @@ class TestUrPipeline(unittest.TestCase):
                     shutil.copy2(helper_dir / hname, dst)
                 _assemble_stage(stage, work / f"{folder}.dex", folder)
 
+    def test_apkeditor_build_dex_64k_overflow_triggers_redivision_and_clears_cache(self) -> None:
+        """Verify _run_apkeditor_build_with_redivision runs redivision.jar on APKEDITOR
+        unpacked dir, deletes stale .cache/, and retries APKEditor build on 64K overflow.
+        """
+        import shutil
+        from unittest import mock
+        from src.core import apk_mods as am
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            apk_src = work / "MiuiMms_apk_src"
+            smali_pkg = apk_src / "smali" / "classes" / "com" / "android" / "mms"
+            smali_pkg.mkdir(parents=True)
+            shutil.copy2(
+                REPO_ROOT / "bin" / "mms_glass" / "smali" / "com" / "android" / "mms" / "MmsGlassHelper.smali",
+                smali_pkg / "MmsGlassHelper.smali",
+            )
+            cache_dir = apk_src / ".cache"
+            cache_dir.mkdir()
+            (cache_dir / "classes2.dex").write_bytes(b"stale")
+            out_apk = work / "MiuiMms.apk"
+            out_apk.write_bytes(b"partial")
+
+            real_run = subprocess.run
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *args, **kwargs):
+                calls.append(list(cmd))
+                if "redivision.jar" in " ".join(cmd):
+                    if shutil.which("java"):
+                        res = real_run(cmd, *args, **kwargs)
+                        if res.returncode != 3221226505:
+                            return res
+                    return subprocess.CompletedProcess(cmd, 0, stdout="redivided ok", stderr="")
+                # First APKEditor build fails with 64K overflow; retry succeeds
+                build_attempt = sum(1 for c in calls if "APKEditor.jar" in " ".join(c))
+                if build_attempt == 1:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="",
+                        stderr="Caused by: org.jf.util.ExceptionWithContext: Unsigned short value out of range: 65538",
+                    )
+                # On retry, stale .cache and partial APK must already be gone
+                self.assertFalse(cache_dir.exists(), ".cache must be cleared before retry")
+                self.assertFalse(out_apk.exists(), "partial output APK must be removed before retry")
+                out_apk.write_bytes(b"PK-ok")
+                return subprocess.CompletedProcess(cmd, 0, stdout="built ok", stderr="")
+
+            with mock.patch.object(am.subprocess, "run", side_effect=fake_run):
+                res = am._run_apkeditor_build_with_redivision(
+                    ["java", "-jar", "APKEditor.jar", "b", "-i", str(apk_src), "-o", str(out_apk)],
+                    "MiuiMms.apk",
+                    str(apk_src),
+                    str(out_apk),
+                    str(work),
+                )
+
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("redivision.jar", " ".join(calls[1]))
+            self.assertEqual(calls[1][-2:], [str(apk_src), "55000"])
+            self.assertTrue(out_apk.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
