@@ -5822,6 +5822,14 @@ PROVISION_MOD_KEYS: tuple[str, ...] = (
     "replace_logo_hyperur",
 )
 
+CONTACTS_MOD_KEYS: tuple[str, ...] = (
+    "contacts_glass",
+)
+
+MMS_MOD_KEYS: tuple[str, ...] = (
+    "mms_glass",
+)
+
 ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "fix_earlier_notification",
     "clock_color_style",
@@ -5843,6 +5851,8 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "anti_kill_powerkeeper",
     "disable_telemetry_powerkeeper",
     "google_services_default",
+    "contacts_glass",
+    "mms_glass",
 )
 
 _SYSTEMUI_HANDLERS: dict[str, str] = {
@@ -5881,6 +5891,14 @@ _JOYOSE_HANDLERS: dict[str, str] = {
 _PROVISION_HANDLERS: dict[str, str] = {
     "google_services_default": "_handle_google_services_default",
     "replace_logo_hyperur": "_handle_replace_logo_provision",
+}
+
+_CONTACTS_HANDLERS: dict[str, str] = {
+    "contacts_glass": "_handle_contacts_glass",
+}
+
+_MMS_HANDLERS: dict[str, str] = {
+    "mms_glass": "_handle_mms_glass",
 }
 
 
@@ -6656,6 +6674,694 @@ def _handle_max_fps_joyose(work_dir: str, settings=None) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# MIUIContactsT.apk & MiuiMms.apk Frosted Glass & Transparency (A15/A16/A17)
+# ---------------------------------------------------------------------------
+
+def _find_product_priv_apk(
+    project_dir: str,
+    primary_rel_parts: tuple[str, ...],
+    apk_names: tuple[str, ...],
+) -> str | None:
+    """Locate a priv-app APK prioritizing ``product/priv-app/...`` then other partitions."""
+    for base in (
+        os.path.join(project_dir, "product", "product"),
+        os.path.join(project_dir, "product"),
+    ):
+        cand = os.path.join(base, *primary_rel_parts)
+        if os.path.isfile(cand):
+            return cand
+
+    partition_roots: list[str] = []
+    for part in ("product", "system_ext", "system", "mi_ext"):
+        for root in (
+            os.path.join(project_dir, part, part),
+            os.path.join(project_dir, part),
+        ):
+            if os.path.isdir(root) and root not in partition_roots:
+                partition_roots.append(root)
+
+    for apk_name in apk_names:
+        for root in partition_roots:
+            matches = sorted(glob.glob(os.path.join(root, "**", apk_name), recursive=True))
+            if matches:
+                return matches[0]
+    return None
+
+
+def _find_contacts_apk(project_dir: str) -> str | None:
+    """Locate ``MIUIContactsT.apk`` (default ``product/priv-app/MIUIContactsT/MIUIContactsT.apk``)."""
+    return _find_product_priv_apk(
+        project_dir,
+        ("priv-app", "MIUIContactsT", "MIUIContactsT.apk"),
+        ("MIUIContactsT.apk", "MIUIContacts.apk"),
+    )
+
+
+def _find_mms_apk(project_dir: str) -> str | None:
+    """Locate ``MiuiMms.apk`` (default ``product/priv-app/MiuiMms/MiuiMms.apk``)."""
+    return _find_product_priv_apk(
+        project_dir,
+        ("priv-app", "MiuiMms", "MiuiMms.apk"),
+        ("MiuiMms.apk", "MiuiMmsT.apk", "Mms.apk"),
+    )
+
+
+def _export_and_decompile_generic_apk(
+    project_dir: str,
+    apk_name: str,
+    src_dir_name: str,
+    finder_fn,
+    work_dir: str | None = None,
+) -> bool:
+    """Export an APK from unpacked partitions and decompile via ``APKEditor.jar``."""
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    framework_ver = read_sdk(project_dir)
+
+    print(f"\n[INFO] Đang export + decompile {apk_name}...")
+    dest_dir = work_dir or project_dir
+    src_apk = finder_fn(project_dir)
+    if src_apk is None:
+        print(f"\n[WARN] Không tìm thấy {apk_name} trong product/system_ext/system/mi_ext")
+        return False
+
+    dest_apk = os.path.join(dest_dir, apk_name)
+    dest_apk_src = os.path.join(dest_dir, src_dir_name)
+    apk_editor_src = os.path.join(cwd_path, "bin", "apktool", APK_EDITOR_JAR_NAME)
+    apk_editor_dst = os.path.join(dest_dir, APK_EDITOR_JAR_NAME)
+
+    print(f"\n[OK] Tìm thấy {apk_name}: {src_apk}")
+    try:
+        if os.path.exists(dest_apk):
+            os.remove(dest_apk)
+        shutil.copy2(src_apk, dest_apk)
+        print(f"\n[OK] Đã xuất {apk_name} -> {dest_apk}")
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi xuất {apk_name}: {exc}")
+        return False
+
+    if not os.path.isfile(apk_editor_src):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_src}")
+        return False
+
+    try:
+        if os.path.exists(apk_editor_dst):
+            os.remove(apk_editor_dst)
+        shutil.copy2(apk_editor_src, apk_editor_dst)
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi copy {APK_EDITOR_JAR_NAME}: {exc}")
+        return False
+
+    try:
+        if os.path.exists(dest_apk_src):
+            shutil.rmtree(dest_apk_src)
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_dst,
+            "d",
+            "-framework-version",
+            str(framework_ver),
+            "-i",
+            dest_apk,
+            "-o",
+            dest_apk_src,
+        ]
+        print(f"\n[OK] Đang decompile {apk_name} -> {dest_apk_src} ...")
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=dest_dir)
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            print(f"\n[ERROR] Lỗi khi decompile {apk_name}: {err or f'exit code {result.returncode}'}")
+            return False
+        if os.path.isdir(dest_apk_src):
+            print(f"\n[OK] Đã decompile xong {apk_name}")
+            return True
+        print(f"\n[WARN] Lệnh decompile đã chạy nhưng không tạo thư mục {dest_apk_src}")
+        return False
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi decompile {apk_name}: {exc}")
+        return False
+
+
+def _recompile_generic_apk(
+    work_dir: str,
+    apk_name: str,
+    src_dir_name: str,
+    project_dir: str | None = None,
+) -> bool:
+    """Rebuild an APK from its decompiled directory via ``APKEditor.jar``."""
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    framework_ver = read_sdk(project_dir or work_dir)
+    apk_src_dir = os.path.join(work_dir, src_dir_name)
+    output_apk = os.path.join(work_dir, apk_name)
+    apk_editor_jar = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+    if not os.path.isfile(apk_editor_jar):
+        apk_editor_jar = os.path.join(cwd_path, "bin", "apktool", APK_EDITOR_JAR_NAME)
+
+    print(f"\n[INFO] Đang recompile {apk_name}...")
+    if not os.path.isdir(apk_src_dir):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir} để build lại APK")
+        return False
+    if not os.path.isfile(apk_editor_jar):
+        print(f"\n[ERROR] Không tìm thấy {APK_EDITOR_JAR_NAME} tại {apk_editor_jar}")
+        return False
+
+    try:
+        if os.path.exists(output_apk):
+            os.remove(output_apk)
+        cmd = [
+            "java",
+            "-jar",
+            apk_editor_jar,
+            "b",
+            "-framework-version",
+            str(framework_ver),
+            "-i",
+            apk_src_dir,
+            "-o",
+            output_apk,
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=work_dir)
+        if not os.path.isfile(output_apk):
+            print(f"\n[ERROR] Build lại {apk_name} thất bại: không tạo được file output")
+            return False
+        print(f"\n[OK] Build lại thành công -> {output_apk}")
+        shutil.rmtree(apk_src_dir, ignore_errors=True)
+        return True
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        print(f"\n[ERROR] Lỗi khi build lại {apk_name}: {err or f'exit code {exc.returncode}'}")
+        return False
+    except FileNotFoundError:
+        print(f"\n[ERROR] Không tìm thấy Java để chạy {APK_EDITOR_JAR_NAME}")
+        return False
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi build lại {apk_name}: {exc}")
+        return False
+
+
+def _restore_generic_apk_to_project(
+    project_dir: str,
+    work_dir: str,
+    apk_name: str,
+    finder_fn,
+) -> bool:
+    """Move rebuilt APK back to its original partition path and remove stale ``oat/``."""
+    APK_EDITOR_JAR_NAME = "APKEditor.jar"
+    rebuilt_apk = os.path.join(work_dir, apk_name)
+    apk_editor_in_workdir = os.path.join(work_dir, APK_EDITOR_JAR_NAME)
+
+    if not os.path.isfile(rebuilt_apk):
+        print(f"\n[ERROR] Không tìm thấy APK đã build lại tại {rebuilt_apk}")
+        return False
+    target_apk = finder_fn(project_dir)
+    if target_apk is None:
+        print(f"\n[ERROR] Không tìm thấy đích {apk_name} để ghi đè")
+        return False
+
+    try:
+        if os.path.exists(target_apk):
+            try:
+                os.remove(target_apk)
+            except OSError:
+                pass
+        shutil.move(rebuilt_apk, target_apk)
+        print(f"\n[OK] Đã di chuyển {apk_name} mới build -> {target_apk}")
+
+        oat_dir = os.path.join(os.path.dirname(target_apk), "oat")
+        if os.path.isdir(oat_dir):
+            shutil.rmtree(oat_dir, ignore_errors=True)
+            print(f"\n[OK] Đã xóa oat/ cũ -> {oat_dir}")
+
+        if os.path.exists(apk_editor_in_workdir):
+            try:
+                os.remove(apk_editor_in_workdir)
+            except OSError:
+                pass
+        return True
+    except Exception as exc:
+        print(f"\n[ERROR] Lỗi khi khôi phục {apk_name}: {exc}")
+        return False
+
+
+def export_and_decompile_contacts(project_dir: str, work_dir: str = None) -> bool:
+    return _export_and_decompile_generic_apk(
+        project_dir, "MIUIContactsT.apk", "MIUIContactsT_apk_src", _find_contacts_apk, work_dir
+    )
+
+
+def recompile_contacts_apk(work_dir: str, project_dir: str = None) -> bool:
+    return _recompile_generic_apk(work_dir, "MIUIContactsT.apk", "MIUIContactsT_apk_src", project_dir)
+
+
+def restore_recompiled_contacts_to_project(project_dir: str, work_dir: str) -> bool:
+    return _restore_generic_apk_to_project(project_dir, work_dir, "MIUIContactsT.apk", _find_contacts_apk)
+
+
+def export_and_decompile_mms(project_dir: str, work_dir: str = None) -> bool:
+    return _export_and_decompile_generic_apk(
+        project_dir, "MiuiMms.apk", "MiuiMms_apk_src", _find_mms_apk, work_dir
+    )
+
+
+def recompile_mms_apk(work_dir: str, project_dir: str = None) -> bool:
+    return _recompile_generic_apk(work_dir, "MiuiMms.apk", "MiuiMms_apk_src", project_dir)
+
+
+def restore_recompiled_mms_to_project(project_dir: str, work_dir: str) -> bool:
+    return _restore_generic_apk_to_project(project_dir, work_dir, "MiuiMms.apk", _find_mms_apk)
+
+
+def _resolve_glass_bundle(bundle_name: str) -> str | None:
+    """Resolve ``bin/<bundle_name>`` directory across cwd / repo root / module root."""
+    for base in (cwd_path, os.getcwd(), os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))):
+        cand = os.path.join(base, "bin", bundle_name)
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
+def _patch_app_frosted_glass(
+    work_dir: str,
+    *,
+    app_label: str,
+    apk_src_dir_name: str,
+    bundle_name: str,
+    pkg_rel: str,
+    helper_name: str,
+    default_app_desc: str,
+    pref_anchor_descs: tuple[str, ...],
+    pref_activity_desc: str | None = None,
+    hook_bottom_nav: bool = False,
+) -> None:
+    """Stage ``*GlassHelper*.smali`` and apply A15/A16/A17-safe glass hooks (unobfuscated & R8).
+
+    Hooks:
+      1. Application ``onCreate()V`` -> ``<Helper>.init(this)``
+      2. Preference ``FrameDecoration`` & ``CardItemDecoration`` ``Paint.setColor(I)V``
+         -> ``<Helper>.adjustCardColor(I)I`` (supports both unobfuscated & R8-renamed classes)
+      3. ``BaseDecoration`` ``Canvas.saveLayerAlpha(RectF, 0xff)``
+         -> ``<Helper>.getLayerCardAlpha()I``
+      4. ``ActionBarContainer.onDraw(Canvas)V`` -> early return when glass enabled
+      5. (Optional) ``BottomNavigationView`` (``setEnableBlur``, ``setBackgroundVisible``, ``onDraw``)
+    """
+    import re as _re
+
+    helper_desc = f"L{pkg_rel}/{helper_name};"
+    helper_files = tuple(
+        [f"{helper_name}.smali"] + [f"{helper_name}${i}.smali" for i in range(1, 5)]
+    )
+
+    print(f"\n[INFO] Đang cài đặt nền kính mờ & độ trong suốt cho {app_label}...")
+    bundle_root = _resolve_glass_bundle(bundle_name)
+    if bundle_root is None:
+        print(f"\n[ERROR] Không tìm thấy thư mục bin/{bundle_name} - hủy patch")
+        return
+
+    src_smali_dir = os.path.join(bundle_root, "smali", *pkg_rel.split("/"))
+    if not all(os.path.isfile(os.path.join(src_smali_dir, fn)) for fn in helper_files):
+        print(f"\n[ERROR] Thiếu file {helper_name}*.smali trong bin/{bundle_name} - hủy patch")
+        return
+
+    apk_src_dir = os.path.join(work_dir, apk_src_dir_name)
+    smali_root = os.path.join(apk_src_dir, "smali")
+    if not os.path.isdir(apk_src_dir) or not os.path.isdir(smali_root):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {apk_src_dir}. Hãy chạy export + decompile trước")
+        return
+
+    # 1. Discover classes* dex dirs, remove stale helpers, copy into highest classes*
+    dex_dirs: list[tuple[int, str, str]] = []
+    pkg_parts = pkg_rel.split("/")
+    for entry in os.listdir(smali_root):
+        full = os.path.join(smali_root, entry)
+        if not os.path.isdir(full) or not entry.startswith("classes"):
+            continue
+        pkg_dir = os.path.join(full, *pkg_parts)
+        if os.path.isdir(pkg_dir):
+            for fn in helper_files:
+                stale = os.path.join(pkg_dir, fn)
+                if os.path.isfile(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+        suffix = entry[len("classes"):]
+        order = 1 if suffix == "" else (int(suffix) if suffix.isdigit() else 0)
+        dex_dirs.append((order, entry, full))
+
+    if not dex_dirs:
+        print(f"\n[ERROR] Không tìm thấy thư mục classes* trong {smali_root}")
+        return
+    dex_dirs.sort()
+    _, target_dex_name, target_dex_root = dex_dirs[-1]
+    target_pkg_dir = os.path.join(target_dex_root, *pkg_parts)
+    os.makedirs(target_pkg_dir, exist_ok=True)
+    for fn in helper_files:
+        shutil.copy2(os.path.join(src_smali_dir, fn), os.path.join(target_pkg_dir, fn))
+    print(f"\n[OK] Đã chép {len(helper_files)} file {helper_name}*.smali -> {target_dex_name}")
+
+    def _find_desc_smali(desc: str) -> tuple[str | None, str | None]:
+        rel_parts = desc.strip("L;").split("/")
+        rel_parts[-1] = rel_parts[-1] + ".smali"
+        for _, _dex_name, dex_root in dex_dirs:
+            cand = os.path.join(dex_root, *rel_parts)
+            if os.path.isfile(cand):
+                return cand, dex_root
+        return None, None
+
+    # 2. Hook Application.onCreate()V (resolve from AndroidManifest.xml first)
+    app_desc = default_app_desc
+    manifest_path = os.path.join(apk_src_dir, "AndroidManifest.xml")
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8", errors="ignore") as fh:
+            man_txt = fh.read()
+        app_m = _re.search(r'<application\b[^>]*android:name="([^"]+)"', man_txt)
+        if app_m:
+            raw_name = app_m.group(1).strip()
+            if raw_name and not raw_name.startswith("."):
+                app_desc = "L" + raw_name.replace(".", "/") + ";"
+
+    app_path, _ = _find_desc_smali(app_desc)
+    if app_path is None and app_desc != default_app_desc:
+        app_path, _ = _find_desc_smali(default_app_desc)
+    if app_path:
+        with open(app_path, "r", encoding="utf-8", errors="ignore") as fh:
+            app_txt = fh.read()
+        if f"{helper_desc}->init(" in app_txt:
+            print(f"\n[SKIP] {os.path.basename(app_path)} đã được patch {bundle_name} trước đó")
+        else:
+            def _patch_app_oncreate(m: _re.Match) -> str:
+                body = m.group(2)
+                new_body, cnt = _re.subn(
+                    r"(invoke-super\s+\{p0\},\s+L[^\s;]+;->onCreate\(\)V)",
+                    rf"\1\n\n    invoke-static {{p0}}, {helper_desc}->init(Landroid/app/Application;)V",
+                    body,
+                    count=1,
+                )
+                return m.group(1) + new_body + m.group(3)
+
+            app_new, n_app = _re.subn(
+                r"(\.method\s+public(?:\s+final)?\s+onCreate\(\)V\b)([\s\S]*?)(\.end method)",
+                _patch_app_oncreate,
+                app_txt,
+                count=1,
+            )
+            if n_app and f"{helper_desc}->init(" in app_new:
+                with open(app_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(app_new)
+                print(f"\n[OK] Đã hook {os.path.basename(app_path)}.onCreate() -> {helper_name}.init(this)")
+            else:
+                print(f"\n[WARN] Không tìm thấy invoke-super onCreate() trong {app_path}")
+    else:
+        print(f"\n[WARN] Không tìm thấy Application smali ({app_desc})")
+
+    # 3. Discover Preference FrameDecoration, CardItemDecoration & BaseDecoration (unobfuscated + R8)
+    paint_targets: list[str] = []
+    base_targets: list[tuple[str, str]] = []  # (path, desc)
+    seen_paint: set[str] = set()
+    seen_base: set[str] = set()
+
+    def _add_paint_target(p: str | None) -> None:
+        if p and p not in seen_paint:
+            seen_paint.add(p)
+            paint_targets.append(p)
+
+    def _add_base_target(p: str | None, desc: str | None) -> None:
+        if p and desc and p not in seen_base:
+            seen_base.add(p)
+            base_targets.append((p, desc))
+
+    # 3a. Unobfuscated standard MIUIX paths (Contacts A15/A16, etc.)
+    for unobf_desc in (
+        "Lmiuix/preference/PreferenceFragment$FrameDecoration;",
+        "Lmiuix/recyclerview/card/CardItemDecoration;",
+    ):
+        p, _ = _find_desc_smali(unobf_desc)
+        _add_paint_target(p)
+    p_base_unobf, _ = _find_desc_smali("Lmiuix/recyclerview/card/base/BaseDecoration;")
+    _add_base_target(p_base_unobf, "Lmiuix/recyclerview/card/base/BaseDecoration;")
+
+    # 3b. Dynamic R8 inheritance trace from anchor fragments / preference activity
+    anchors: list[str] = list(pref_anchor_descs)
+    if pref_activity_desc:
+        pa_path, _ = _find_desc_smali(pref_activity_desc)
+        if pa_path:
+            with open(pa_path, "r", encoding="utf-8", errors="ignore") as fh:
+                pa_txt = fh.read()
+            prefix = _re.escape(pref_activity_desc[:-1])
+            for inn in sorted(set(_re.findall(prefix + r"\$[^;\s]+;", pa_txt))):
+                if inn not in anchors:
+                    anchors.append(inn)
+
+    for anc in anchors:
+        cur = anc
+        for _ in range(8):
+            cur_p, _ = _find_desc_smali(cur)
+            if not cur_p:
+                break
+            with open(cur_p, "r", encoding="utf-8", errors="ignore") as fh:
+                cur_txt = fh.read()
+            sup_m = _re.search(r"^\.super\s+([^\s]+)", cur_txt, _re.MULTILINE)
+            if not sup_m:
+                break
+            sup_desc = sup_m.group(1)
+            if sup_desc.startswith("Landroidx/preference/"):
+                # ``cur`` is PreferenceFragment (unobfuscated or R8)
+                cur_prefix = _re.escape(cur[:-1])
+                inners = sorted(set(_re.findall(cur_prefix + r"\$[^;\s]+;", cur_txt)))
+                for inn in inners:
+                    ip, _ = _find_desc_smali(inn)
+                    if not ip:
+                        continue
+                    with open(ip, "r", encoding="utf-8", errors="ignore") as fh:
+                        itxt = fh.read()
+                    if "Landroid/graphics/Paint;->setColor(I)V" in itxt:
+                        _add_paint_target(ip)
+                        isup_m = _re.search(r"^\.super\s+([^\s]+)", itxt, _re.MULTILINE)
+                        if isup_m:
+                            b_desc = isup_m.group(1)
+                            bp, bdex = _find_desc_smali(b_desc)
+                            if bp:
+                                _add_base_target(bp, b_desc)
+                                # Also locate sibling subclasses of R8 BaseDecoration (e.g. CardItemDecoration)
+                                if bdex and b_desc != "Lmiuix/recyclerview/card/base/BaseDecoration;":
+                                    super_needle = f".super {b_desc}".encode("utf-8")
+                                    for r_dir, _, fnames in os.walk(bdex):
+                                        for fn in fnames:
+                                            if not fn.endswith(".smali"):
+                                                continue
+                                            cand_p = os.path.join(r_dir, fn)
+                                            if cand_p in seen_paint:
+                                                continue
+                                            try:
+                                                with open(cand_p, "rb") as bf:
+                                                    hdr = bf.read(256)
+                                                if super_needle in hdr:
+                                                    with open(cand_p, "r", encoding="utf-8", errors="ignore") as tf:
+                                                        cand_txt = tf.read()
+                                                    if "Landroid/graphics/Paint;->setColor(I)V" in cand_txt:
+                                                        _add_paint_target(cand_p)
+                                            except OSError:
+                                                pass
+                break
+            if sup_desc.startswith("Ljava/"):
+                break
+            cur = sup_desc
+
+    # 3c. Hook Paint.setColor(I)V on every discovered FrameDecoration / CardItemDecoration
+    total_paint_hooks = 0
+    for target_p in paint_targets:
+        with open(target_p, "r", encoding="utf-8", errors="ignore") as fh:
+            txt = fh.read()
+        if f"{helper_desc}->adjustCardColor(I)I" in txt:
+            continue
+        pat_col = _re.compile(r"([ \t]*)invoke-virtual \{(\w+), (\w+)\}, Landroid/graphics/Paint;->setColor\(I\)V")
+
+        def _repl_col(m: _re.Match) -> str:
+            ind, paint_r, col_r = m.group(1), m.group(2), m.group(3)
+            return (
+                f"{ind}invoke-static {{{col_r}}}, {helper_desc}->adjustCardColor(I)I\n\n"
+                f"{ind}move-result {col_r}\n\n"
+                f"{ind}invoke-virtual {{{paint_r}, {col_r}}}, Landroid/graphics/Paint;->setColor(I)V"
+            )
+
+        new_txt, cnt = pat_col.subn(_repl_col, txt)
+        if cnt:
+            with open(target_p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(new_txt)
+            total_paint_hooks += cnt
+            print(f"\n[OK] Đã hook {cnt} Paint.setColor -> {os.path.relpath(target_p, smali_root)}")
+
+    # 3d. Hook BaseDecoration.saveLayerAlpha(RectF, 0xff) -> getLayerCardAlpha()
+    total_layer_hooks = 0
+    for base_p, _bdesc in base_targets:
+        with open(base_p, "r", encoding="utf-8", errors="ignore") as fh:
+            txt = fh.read()
+        if f"{helper_desc}->getLayerCardAlpha()I" in txt:
+            continue
+        if "saveLayerAlpha(Landroid/graphics/RectF;I)I" not in txt:
+            continue
+        pat_sla = _re.compile(
+            r"([ \t]*)const/16 (\w+), 0xff((?:\s*\r?\n(?:\s*\.line \d+)?)*\s*\r?\n[ \t]*invoke-virtual \{[^}]+, \2\}, Landroid/graphics/Canvas;->saveLayerAlpha\(Landroid/graphics/RectF;I\)I)"
+        )
+
+        def _repl_sla(m: _re.Match) -> str:
+            ind, reg, tail = m.group(1), m.group(2), m.group(3)
+            return (
+                f"{ind}invoke-static {{}}, {helper_desc}->getLayerCardAlpha()I\n\n"
+                f"{ind}move-result {reg}{tail}"
+            )
+
+        new_txt, cnt = pat_sla.subn(_repl_sla, txt)
+        if cnt:
+            with open(base_p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(new_txt)
+            total_layer_hooks += cnt
+            print(f"\n[OK] Đã hook saveLayerAlpha ({cnt}) -> {os.path.relpath(base_p, smali_root)}")
+
+    # 4. Hook ActionBarContainer.onDraw(Canvas)V -> early return when glass enabled
+    abc_p, _ = _find_desc_smali("Lmiuix/appcompat/internal/app/widget/ActionBarContainer;")
+    if abc_p:
+        with open(abc_p, "r", encoding="utf-8", errors="ignore") as fh:
+            abc_txt = fh.read()
+        if f"{helper_desc}->isEnabled()Z" in abc_txt:
+            print(f"\n[SKIP] ActionBarContainer.onDraw() đã được patch {bundle_name} trước đó")
+        else:
+            pat_abc = _re.compile(
+                r"(\.method public(?: final)? onDraw\(Landroid/graphics/Canvas;\)V\s*\r?\n\s*\.locals )(\d+)(\s*\r?\n)"
+            )
+
+            def _repl_abc(m: _re.Match) -> str:
+                locs = max(1, int(m.group(2)))
+                return (
+                    f"{m.group(1)}{locs}{m.group(3)}\n"
+                    f"    invoke-static {{}}, {helper_desc}->isEnabled()Z\n\n"
+                    f"    move-result v0\n\n"
+                    f"    if-eqz v0, :cond_ur_glass_abc\n\n"
+                    f"    return-void\n\n"
+                    f"    :cond_ur_glass_abc\n"
+                )
+
+            abc_new, n_abc = pat_abc.subn(_repl_abc, abc_txt, count=1)
+            if n_abc:
+                with open(abc_p, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(abc_new)
+                print(f"\n[OK] Đã hook ActionBarContainer.onDraw() ({app_label})")
+
+    # 5. Optional: Hook BottomNavigationView (Contacts)
+    if hook_bottom_nav:
+        bnv_p, _ = _find_desc_smali("Lmiuix/navigator/bottomnavigation/BottomNavigationView;")
+        if not bnv_p:
+            bnv_p, _ = _find_desc_smali("Lmiuix/bottomnavigation/BottomNavigationView;")
+        if bnv_p:
+            with open(bnv_p, "r", encoding="utf-8", errors="ignore") as fh:
+                bnv_txt = fh.read()
+            if f"{helper_desc}->isEnabled()Z" in bnv_txt:
+                print(f"\n[SKIP] BottomNavigationView đã được patch {bundle_name} trước đó")
+            else:
+                changed = False
+                pat_blur = _re.compile(
+                    r"(\.method public(?: final)? setEnableBlur\(Z\)V\s*\r?\n\s*\.locals )(\d+)(\s*\r?\n)"
+                )
+
+                def _repl_blur(m: _re.Match) -> str:
+                    locs = max(1, int(m.group(2)))
+                    return (
+                        f"{m.group(1)}{locs}{m.group(3)}\n"
+                        f"    invoke-static {{}}, {helper_desc}->isEnabled()Z\n\n"
+                        f"    move-result v0\n\n"
+                        f"    if-eqz v0, :cond_ur_glass_bnv_blur\n\n"
+                        f"    const/4 p1, 0x0\n\n"
+                        f"    :cond_ur_glass_bnv_blur\n"
+                    )
+
+                bnv_txt, n1 = pat_blur.subn(_repl_blur, bnv_txt, count=1)
+                changed = changed or bool(n1)
+
+                pat_bg = _re.compile(
+                    r"(\.method public(?: final)? setBackgroundVisible\(Z\)V\s*\r?\n\s*\.locals )(\d+)(\s*\r?\n)"
+                )
+
+                def _repl_bg(m: _re.Match) -> str:
+                    locs = max(1, int(m.group(2)))
+                    return (
+                        f"{m.group(1)}{locs}{m.group(3)}\n"
+                        f"    invoke-static {{}}, {helper_desc}->isEnabled()Z\n\n"
+                        f"    move-result v0\n\n"
+                        f"    if-eqz v0, :cond_ur_glass_bnv_bg\n\n"
+                        f"    const/4 v0, 0x0\n\n"
+                        f"    invoke-virtual {{p0, v0}}, Landroid/view/View;->setBackgroundColor(I)V\n\n"
+                        f"    return-void\n\n"
+                        f"    :cond_ur_glass_bnv_bg\n"
+                    )
+
+                bnv_txt, n2 = pat_bg.subn(_repl_bg, bnv_txt, count=1)
+                changed = changed or bool(n2)
+
+                pat_draw = _re.compile(
+                    r"(\.method (?:protected|public)(?: final)? onDraw\(Landroid/graphics/Canvas;\)V\s*\r?\n\s*\.locals \d+\s*\r?\n[\s\S]*?invoke-super \{p0, p1\}, Landroid/widget/FrameLayout;->onDraw\(Landroid/graphics/Canvas;\)V\s*\r?\n)"
+                )
+                draw_guard = (
+                    f"    invoke-static {{}}, {helper_desc}->isEnabled()Z\n\n"
+                    f"    move-result v0\n\n"
+                    f"    if-eqz v0, :cond_ur_glass_bnv_draw\n\n"
+                    f"    return-void\n\n"
+                    f"    :cond_ur_glass_bnv_draw\n"
+                )
+                bnv_txt, n3 = pat_draw.subn(r"\g<1>\n" + draw_guard, bnv_txt, count=1)
+                changed = changed or bool(n3)
+
+                if changed:
+                    with open(bnv_p, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(bnv_txt)
+                    print(
+                        f"\n[OK] Đã hook BottomNavigationView ({app_label}: blur={n1}, bg={n2}, onDraw={n3})"
+                    )
+
+    print(
+        f"\n[OK] {app_label} frosted glass hoàn tất "
+        f"(Paint.setColor={total_paint_hooks}, saveLayerAlpha={total_layer_hooks})."
+    )
+
+
+def _handle_contacts_glass(work_dir: str, settings=None) -> None:
+    """Install Contacts (MIUIContactsT.apk) Frosted Glass & Transparency mod (A15/A16/A17)."""
+    _patch_app_frosted_glass(
+        work_dir,
+        app_label="MIUIContactsT",
+        apk_src_dir_name="MIUIContactsT_apk_src",
+        bundle_name="contacts_glass",
+        pkg_rel="com/android/contacts",
+        helper_name="ContactsGlassHelper",
+        default_app_desc="Lcom/android/contacts/ContactsApplication;",
+        pref_anchor_descs=(
+            "Lcom/android/contacts/preference/DisplayOptionsPreferenceFragment;",
+            "Lcom/android/contacts/preference/DialpadTouchTonePreferenceFragment;",
+        ),
+        pref_activity_desc=None,
+        hook_bottom_nav=True,
+    )
+
+
+def _handle_mms_glass(work_dir: str, settings=None) -> None:
+    """Install Messaging (MiuiMms.apk) Frosted Glass & Transparency mod (A15/A16/A17)."""
+    _patch_app_frosted_glass(
+        work_dir,
+        app_label="MiuiMms",
+        apk_src_dir_name="MiuiMms_apk_src",
+        bundle_name="mms_glass",
+        pkg_rel="com/android/mms",
+        helper_name="MmsGlassHelper",
+        default_app_desc="Lcom/android/mms/MmsApp;",
+        pref_anchor_descs=(),
+        pref_activity_desc="Lcom/android/mms/ui/MessagingPreferenceActivity;",
+        hook_bottom_nav=False,
+    )
+
+
 class _ApkSettingsStub:
     def __init__(self, enabled_keys: set[str]) -> None:
         for key in ALL_APK_MOD_KEYS:
@@ -6674,6 +7380,8 @@ def cleanup_apk_staging(source_dir: str | Path) -> None:
         "PowerKeeper.apk",
         "Joyose.apk",
         "Provision.apk",
+        "MIUIContactsT.apk",
+        "MiuiMms.apk",
     ):
         p = src / fname
         if p.is_file():
@@ -6687,6 +7395,8 @@ def cleanup_apk_staging(source_dir: str | Path) -> None:
         "PowerKeeper_apk_src",
         "Joyose_apk_src",
         "Provision_apk_src",
+        "MIUIContactsT_apk_src",
+        "MiuiMms_apk_src",
     ):
         d = src / dname
         if d.is_dir():
@@ -6838,6 +7548,52 @@ def run_apk_mods(source_dir: str | Path, group_config: dict[str, list[str]]) -> 
                 if not restore_recompiled_joyose_to_project(src_str, src_str):
                     raise RuntimeError("Failed to restore recompiled Joyose.apk")
                 applied["joyose"] = ran
+                cleanup_apk_staging(src_str)
+
+        # 6. MIUIContactsT (product/priv-app/MIUIContactsT/MIUIContactsT.apk)
+        contacts_keys = [k for k in CONTACTS_MOD_KEYS if k in set(group_config.get("contacts", []))]
+        if contacts_keys:
+            if _find_contacts_apk(src_str) is None:
+                print("\n[WARN] Không tìm thấy MIUIContactsT.apk trong ROM - bỏ qua patch Contacts", flush=True)
+            else:
+                print(f"\n=== APK Mod: MIUIContactsT ({', '.join(contacts_keys)}) ===", flush=True)
+                if not export_and_decompile_contacts(src_str):
+                    raise RuntimeError("Failed to export/decompile MIUIContactsT.apk")
+                ran = []
+                for key in contacts_keys:
+                    fn = globals().get(_CONTACTS_HANDLERS[key])
+                    if fn is not None:
+                        print(f"--- MIUIContactsT handler: {key} ---", flush=True)
+                        fn(src_str, settings_stub)
+                        ran.append(key)
+                if not recompile_contacts_apk(src_str):
+                    raise RuntimeError("Failed to recompile MIUIContactsT.apk")
+                if not restore_recompiled_contacts_to_project(src_str, src_str):
+                    raise RuntimeError("Failed to restore recompiled MIUIContactsT.apk")
+                applied["contacts"] = ran
+                cleanup_apk_staging(src_str)
+
+        # 7. MiuiMms (product/priv-app/MiuiMms/MiuiMms.apk)
+        mms_keys = [k for k in MMS_MOD_KEYS if k in set(group_config.get("mms", []))]
+        if mms_keys:
+            if _find_mms_apk(src_str) is None:
+                print("\n[WARN] Không tìm thấy MiuiMms.apk trong ROM - bỏ qua patch MiuiMms", flush=True)
+            else:
+                print(f"\n=== APK Mod: MiuiMms ({', '.join(mms_keys)}) ===", flush=True)
+                if not export_and_decompile_mms(src_str):
+                    raise RuntimeError("Failed to export/decompile MiuiMms.apk")
+                ran = []
+                for key in mms_keys:
+                    fn = globals().get(_MMS_HANDLERS[key])
+                    if fn is not None:
+                        print(f"--- MiuiMms handler: {key} ---", flush=True)
+                        fn(src_str, settings_stub)
+                        ran.append(key)
+                if not recompile_mms_apk(src_str):
+                    raise RuntimeError("Failed to recompile MiuiMms.apk")
+                if not restore_recompiled_mms_to_project(src_str, src_str):
+                    raise RuntimeError("Failed to restore recompiled MiuiMms.apk")
+                applied["mms"] = ran
                 cleanup_apk_staging(src_str)
     finally:
         cleanup_apk_staging(src_str)

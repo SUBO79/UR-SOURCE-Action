@@ -1076,7 +1076,15 @@ def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
     """Parse ``config.env`` and return enabled APK mods grouped by APK."""
     flags = _parse_config_env(repo_root)
     if flags.get("enable_apk_mods", "false") != "true":
-        return {"systemui": [], "settings": [], "powerkeeper": [], "joyose": [], "provision": []}
+        return {
+            "systemui": [],
+            "settings": [],
+            "powerkeeper": [],
+            "joyose": [],
+            "provision": [],
+            "contacts": [],
+            "mms": [],
+        }
 
     def _pick(group_flag: str, keys: tuple[str, ...], fallback_flag: str | None = None) -> list[str]:
         val = flags.get(group_flag)
@@ -1092,6 +1100,8 @@ def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
         "powerkeeper": _pick("enable_powerkeeper_mods", apk_mods.POWERKEEPER_MOD_KEYS),
         "joyose": _pick("enable_joyose_mods", apk_mods.JOYOSE_MOD_KEYS, fallback_flag="enable_powerkeeper_mods"),
         "provision": _pick("enable_provision_mods", apk_mods.PROVISION_MOD_KEYS),
+        "contacts": _pick("enable_contacts_mods", apk_mods.CONTACTS_MOD_KEYS),
+        "mms": _pick("enable_mms_mods", apk_mods.MMS_MOD_KEYS),
     }
 
 

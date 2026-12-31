@@ -366,6 +366,8 @@ class TestUrPipeline(unittest.TestCase):
             self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 7)
             self.assertEqual(len(mod.JOYOSE_MOD_KEYS), 1)
             self.assertEqual(len(mod.PROVISION_MOD_KEYS), 2)
+            self.assertEqual(mod.CONTACTS_MOD_KEYS, ("contacts_glass",))
+            self.assertEqual(mod.MMS_MOD_KEYS, ("mms_glass",))
         finally:
             builtins.__import__ = real_import
 
@@ -376,6 +378,8 @@ class TestUrPipeline(unittest.TestCase):
         self.assertEqual(cfg["joyose"], ["max_fps"])
         self.assertEqual(len(cfg["provision"]), 2)
         self.assertIn("replace_logo_hyperur", cfg["provision"])
+        self.assertEqual(cfg["contacts"], ["contacts_glass"])
+        self.assertEqual(cfg["mms"], ["mms_glass"])
 
     def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
         import shutil
@@ -2337,6 +2341,226 @@ class TestUrPipeline(unittest.TestCase):
             self.assertIn('android:layout_height="120.0dp"', sub_txt)
             for xp in res.rglob("*.xml"):
                 ET.parse(xp)
+
+    def test_contacts_and_mms_glass_discovery_and_real_a15_a16_a17_smali_compile(self) -> None:
+        """Verify MIUIContactsT (product/priv-app/MIUIContactsT/MIUIContactsT.apk) and
+        MiuiMms (product/priv-app/MiuiMms/MiuiMms.apk) discovery, safe skip when absent,
+        mod_overrides allowlist, and real A15/A16/A17 smali patching + smali.jar DEX assembly.
+        """
+        import shutil
+        from scripts.apply_mod_overrides import parse_overrides
+        from src.core import apk_mods as am
+
+        # 1. Allowlist + handler registry checks
+        valid, ignored = parse_overrides(
+            "enable_contacts_mods=true,enable_mms_mods=false,contacts_glass=true,mms_glass=false"
+        )
+        self.assertEqual(ignored, [])
+        self.assertEqual(
+            valid,
+            {
+                "enable_contacts_mods": "true",
+                "enable_mms_mods": "false",
+                "contacts_glass": "true",
+                "mms_glass": "false",
+            },
+        )
+        self.assertIn("contacts_glass", am.CONTACTS_MOD_KEYS)
+        self.assertIn("mms_glass", am.MMS_MOD_KEYS)
+
+        # 2. APK path discovery + safe skip when absent
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Source"
+            src.mkdir()
+            self.assertIsNone(am._find_contacts_apk(str(src)))
+            self.assertIsNone(am._find_mms_apk(str(src)))
+            applied = am.run_apk_mods(src, {"contacts": ["contacts_glass"], "mms": ["mms_glass"]})
+            self.assertEqual(applied, {})
+
+            c_apk = src / "product" / "priv-app" / "MIUIContactsT" / "MIUIContactsT.apk"
+            m_apk = src / "product" / "priv-app" / "MiuiMms" / "MiuiMms.apk"
+            c_apk.parent.mkdir(parents=True)
+            m_apk.parent.mkdir(parents=True)
+            c_apk.write_bytes(b"PK")
+            m_apk.write_bytes(b"PK")
+            self.assertEqual(am._find_contacts_apk(str(src)), str(c_apk))
+            self.assertEqual(am._find_mms_apk(str(src)), str(m_apk))
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+
+        def _assemble_stage(stage_dir: Path, out_dex: Path, label: str) -> None:
+            if not (shutil.which("java") and smali_jar.is_file()):
+                return
+            proc = subprocess.run(
+                ["java", "-jar", str(smali_jar), "a", str(stage_dir), "-o", str(out_dex), "--api", "35"],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 3221226505:
+                self.assertEqual(proc.returncode, 0, f"{label}:\n{proc.stderr or proc.stdout}")
+                self.assertTrue(out_dex.is_file() and out_dex.stat().st_size > 0, label)
+
+        # 3. Real Contacts A15 / A16 / A17 (unobfuscated A15/A16 + R8 A17)
+        contacts_cases = [
+            (
+                "MIUIContactsT_15_apk_src",
+                "classes3",
+                [
+                    ("classes", "com/android/contacts/ContactsApplication.smali"),
+                    ("classes2", "miuix/appcompat/internal/app/widget/ActionBarContainer.smali"),
+                    ("classes2", "miuix/navigator/bottomnavigation/BottomNavigationView.smali"),
+                    ("classes3", "miuix/preference/PreferenceFragment$FrameDecoration.smali"),
+                    ("classes3", "miuix/recyclerview/card/CardItemDecoration.smali"),
+                    ("classes3", "miuix/recyclerview/card/base/BaseDecoration.smali"),
+                ],
+                5,
+                1,
+            ),
+            (
+                "MIUIContactsT_17_apk_src",
+                "classes4",
+                [
+                    ("classes", "com/android/contacts/ContactsApplication.smali"),
+                    ("classes", "com/android/contacts/preference/DisplayOptionsPreferenceFragment.smali"),
+                    ("classes2", "miuix/appcompat/internal/app/widget/ActionBarContainer.smali"),
+                    ("classes3", "miuix/navigator/bottomnavigation/BottomNavigationView.smali"),
+                    ("classes3", "miuix/preference/u.smali"),
+                    ("classes3", "miuix/preference/u$e.smali"),
+                    ("classes3", "g9/a.smali"),
+                    ("classes3", "f9/f.smali"),
+                ],
+                6,
+                1,
+            ),
+        ]
+
+        for folder, top_cls, files, exp_fd_sets, exp_cid_sets in contacts_cases:
+            real_root = REPO_ROOT.parent / folder
+            if not real_root.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                c_src = work / "MIUIContactsT_apk_src"
+                (c_src / "smali" / top_cls).mkdir(parents=True, exist_ok=True)
+                shutil.copy2(real_root / "AndroidManifest.xml", c_src / "AndroidManifest.xml")
+                copied: list[tuple[str, Path]] = []
+                for cls_dir, rel in files:
+                    src_f = real_root / "smali" / cls_dir / rel
+                    self.assertTrue(src_f.is_file(), f"Missing {src_f}")
+                    dst_f = c_src / "smali" / cls_dir / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    copied.append((rel, dst_f))
+
+                am._handle_contacts_glass(str(work), None)
+                pass1 = {rel: p.read_text(encoding="utf-8") for rel, p in copied}
+                am._handle_contacts_glass(str(work), None)
+                pass2 = {rel: p.read_text(encoding="utf-8") for rel, p in copied}
+                self.assertEqual(pass1, pass2, f"{folder} not idempotent")
+
+                self.assertIn("Lcom/android/contacts/ContactsGlassHelper;->init(Landroid/app/Application;)V", pass1["com/android/contacts/ContactsApplication.smali"], folder)
+                self.assertIn("Lcom/android/contacts/ContactsGlassHelper;->isEnabled()Z", pass1["miuix/appcompat/internal/app/widget/ActionBarContainer.smali"], folder)
+                self.assertEqual(pass1["miuix/navigator/bottomnavigation/BottomNavigationView.smali"].count("Lcom/android/contacts/ContactsGlassHelper;->isEnabled()Z"), 3, folder)
+
+                fd_rel = [r for r, _ in copied if "FrameDecoration" in r or r.endswith("u$e.smali")][0]
+                cid_rel = [r for r, _ in copied if "CardItemDecoration" in r or r.endswith("f9/f.smali")][0]
+                base_rel = [r for r, _ in copied if "BaseDecoration" in r or r.endswith("g9/a.smali")][0]
+                self.assertEqual(pass1[fd_rel].count("Lcom/android/contacts/ContactsGlassHelper;->adjustCardColor(I)I"), exp_fd_sets, folder)
+                self.assertEqual(pass1[cid_rel].count("Lcom/android/contacts/ContactsGlassHelper;->adjustCardColor(I)I"), exp_cid_sets, folder)
+                self.assertIn("Lcom/android/contacts/ContactsGlassHelper;->getLayerCardAlpha()I", pass1[base_rel], folder)
+
+                stage = work / "dex_stage"
+                for rel, p in copied:
+                    dst = stage / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, dst)
+                helper_dir = c_src / "smali" / top_cls / "com/android/contacts"
+                self.assertIn("hyperur_contacts_mms_glass_enabled", (helper_dir / "ContactsGlassHelper.smali").read_text(encoding="utf-8"), folder)
+                for hname in ("ContactsGlassHelper.smali", "ContactsGlassHelper$1.smali", "ContactsGlassHelper$2.smali", "ContactsGlassHelper$3.smali", "ContactsGlassHelper$4.smali"):
+                    self.assertTrue((helper_dir / hname).is_file(), f"{folder}: missing {hname}")
+                    dst = stage / "com/android/contacts" / hname
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(helper_dir / hname, dst)
+                _assemble_stage(stage, work / f"{folder}.dex", folder)
+
+        # 4. Real Mms A15 / A17 (R8-obfuscated PreferenceFragment + FrameDecoration + BaseDecoration)
+        mms_cases = [
+            (
+                "MiuiMms_15_apk_src",
+                "classes2",
+                [
+                    ("classes", "com/android/mms/MmsApp.smali"),
+                    ("classes", "com/android/mms/ui/MessagingPreferenceActivity.smali"),
+                    ("classes", "com/android/mms/ui/MessagingPreferenceActivity$b.smali"),
+                    ("classes", "sn/m.smali"),
+                    ("classes", "sn/m$a.smali"),
+                    ("classes", "un/a.smali"),
+                    ("classes", "miuix/appcompat/internal/app/widget/ActionBarContainer.smali"),
+                ],
+                "sn/m$a.smali",
+                "un/a.smali",
+                6,
+            ),
+            (
+                "MiuiMms_17_apk_src",
+                "classes2",
+                [
+                    ("classes", "com/android/mms/MmsApp.smali"),
+                    ("classes", "com/android/mms/ui/MessagingPreferenceActivity.smali"),
+                    ("classes", "com/android/mms/ui/MessagingPreferenceActivity$a.smali"),
+                    ("classes2", "un/p.smali"),
+                    ("classes2", "un/p$c.smali"),
+                    ("classes2", "yn/a.smali"),
+                    ("classes", "miuix/appcompat/internal/app/widget/ActionBarContainer.smali"),
+                ],
+                "un/p$c.smali",
+                "yn/a.smali",
+                6,
+            ),
+        ]
+
+        for folder, top_cls, files, fd_rel, base_rel, exp_fd_sets in mms_cases:
+            real_root = REPO_ROOT.parent / folder
+            if not real_root.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                m_src = work / "MiuiMms_apk_src"
+                (m_src / "smali" / top_cls).mkdir(parents=True, exist_ok=True)
+                shutil.copy2(real_root / "AndroidManifest.xml", m_src / "AndroidManifest.xml")
+                copied = []
+                for cls_dir, rel in files:
+                    src_f = real_root / "smali" / cls_dir / rel
+                    self.assertTrue(src_f.is_file(), f"Missing {src_f}")
+                    dst_f = m_src / "smali" / cls_dir / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    copied.append((rel, dst_f))
+
+                am._handle_mms_glass(str(work), None)
+                pass1 = {rel: p.read_text(encoding="utf-8") for rel, p in copied}
+                am._handle_mms_glass(str(work), None)
+                pass2 = {rel: p.read_text(encoding="utf-8") for rel, p in copied}
+                self.assertEqual(pass1, pass2, f"{folder} not idempotent")
+
+                self.assertIn("Lcom/android/mms/MmsGlassHelper;->init(Landroid/app/Application;)V", pass1["com/android/mms/MmsApp.smali"], folder)
+                self.assertIn("Lcom/android/mms/MmsGlassHelper;->isEnabled()Z", pass1["miuix/appcompat/internal/app/widget/ActionBarContainer.smali"], folder)
+                self.assertEqual(pass1[fd_rel].count("Lcom/android/mms/MmsGlassHelper;->adjustCardColor(I)I"), exp_fd_sets, folder)
+                self.assertIn("Lcom/android/mms/MmsGlassHelper;->getLayerCardAlpha()I", pass1[base_rel], folder)
+
+                stage = work / "dex_stage"
+                for rel, p in copied:
+                    dst = stage / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, dst)
+                helper_dir = m_src / "smali" / top_cls / "com/android/mms"
+                self.assertIn("hyperur_contacts_mms_glass_enabled", (helper_dir / "MmsGlassHelper.smali").read_text(encoding="utf-8"), folder)
+                for hname in ("MmsGlassHelper.smali", "MmsGlassHelper$1.smali", "MmsGlassHelper$2.smali", "MmsGlassHelper$3.smali", "MmsGlassHelper$4.smali"):
+                    self.assertTrue((helper_dir / hname).is_file(), f"{folder}: missing {hname}")
+                    dst = stage / "com/android/mms" / hname
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(helper_dir / hname, dst)
+                _assemble_stage(stage, work / f"{folder}.dex", folder)
 
 
 if __name__ == "__main__":
