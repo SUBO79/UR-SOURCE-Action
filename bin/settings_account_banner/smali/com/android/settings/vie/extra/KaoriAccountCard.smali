@@ -214,24 +214,32 @@
     invoke-virtual {v0, v11}, Landroid/widget/LinearLayout;->setOrientation(I)V
 
     .line 91
-    invoke-virtual {v0, v6}, Landroid/widget/LinearLayout;->setGravity(I)V
+    const/16 v14, 0x11
+
+    invoke-virtual {v0, v14}, Landroid/widget/LinearLayout;->setGravity(I)V
 
     .line 92
-    new-instance v6, Landroid/widget/RelativeLayout$LayoutParams;
+    new-instance v5, Landroid/widget/RelativeLayout$LayoutParams;
 
-    invoke-direct {v6, v9, v9}, Landroid/widget/RelativeLayout$LayoutParams;-><init>(II)V
+    const/high16 v6, 0x43480000    # 200.0f
+
+    invoke-static {v1, v6}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
+
+    move-result v6
+
+    invoke-direct {v5, v6, v8}, Landroid/widget/RelativeLayout$LayoutParams;-><init>(II)V
 
     .line 95
-    const/high16 v12, 0x42480000    # 50.0f
+    const/high16 v6, 0x40c00000    # 6.0f
 
-    invoke-static {v1, v12}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
+    invoke-static {v1, v6}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
 
-    move-result v13
+    move-result v6
 
-    invoke-virtual {v6, v13}, Landroid/widget/RelativeLayout$LayoutParams;->setMarginStart(I)V
+    invoke-virtual {v5, v6}, Landroid/widget/RelativeLayout$LayoutParams;->setMarginStart(I)V
 
     .line 96
-    invoke-virtual {v0, v6}, Landroid/widget/LinearLayout;->setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V
+    invoke-virtual {v0, v5}, Landroid/widget/LinearLayout;->setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V
 
     .line 98
     new-instance v6, Landroid/widget/ImageView;
@@ -239,101 +247,78 @@
     invoke-direct {v6, v1}, Landroid/widget/ImageView;-><init>(Landroid/content/Context;)V
 
     .line 99
-    const v13, 0x1020006
+    const v5, 0x1020006
 
-    invoke-virtual {v6, v13}, Landroid/widget/ImageView;->setId(I)V
+    invoke-virtual {v6, v5}, Landroid/widget/ImageView;->setId(I)V
 
     .line 100
-    new-instance v13, Landroid/widget/LinearLayout$LayoutParams;
-
-    const/high16 v14, 0x42180000    # 38.0f
-
-    invoke-static {v1, v14}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
-
-    move-result v15
-
-    invoke-static {v1, v14}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
-
-    move-result v14
-
-    invoke-direct {v13, v15, v14}, Landroid/widget/LinearLayout$LayoutParams;-><init>(II)V
-
-    .line 101
-    const/16 v14, 0x11
-
-    iput v14, v13, Landroid/widget/LinearLayout$LayoutParams;->gravity:I
-
-    .line 102
-    const/high16 v15, 0x41200000    # 10.0f
-
-    invoke-static {v1, v15}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
-
-    move-result v5
-
-    iput v5, v13, Landroid/widget/LinearLayout$LayoutParams;->topMargin:I
-
-    .line 103
-    const/high16 v5, 0x40c00000    # 6.0f
+    const/high16 v5, 0x42200000    # 40.0f
 
     invoke-static {v1, v5}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
 
     move-result v5
 
-    invoke-virtual {v13, v5}, Landroid/widget/LinearLayout$LayoutParams;->setMarginStart(I)V
+    new-instance v13, Landroid/widget/LinearLayout$LayoutParams;
+
+    invoke-direct {v13, v5, v5}, Landroid/widget/LinearLayout$LayoutParams;-><init>(II)V
+
+    .line 101
+    iput v14, v13, Landroid/widget/LinearLayout$LayoutParams;->gravity:I
+
+    .line 102
+    const/high16 v5, 0x40800000    # 4.0f
+
+    invoke-static {v1, v5}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
+
+    move-result v5
+
+    iput v5, v13, Landroid/widget/LinearLayout$LayoutParams;->bottomMargin:I
 
     .line 104
     invoke-virtual {v6, v13}, Landroid/widget/ImageView;->setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V
 
     .line 105
-    sget-object v5, Landroid/widget/ImageView$ScaleType;->FIT_CENTER:Landroid/widget/ImageView$ScaleType;
+    sget-object v5, Landroid/widget/ImageView$ScaleType;->CENTER_CROP:Landroid/widget/ImageView$ScaleType;
 
     invoke-virtual {v6, v5}, Landroid/widget/ImageView;->setScaleType(Landroid/widget/ImageView$ScaleType;)V
 
     .line 106
-    invoke-virtual {v6, v11}, Landroid/widget/ImageView;->setAdjustViewBounds(Z)V
+    const/4 v5, 0x0
+
+    invoke-virtual {v6, v5}, Landroid/widget/ImageView;->setAdjustViewBounds(Z)V
 
     .line 107
-    invoke-virtual {v0, v6}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;)V
+    new-instance v5, Landroid/graphics/drawable/GradientDrawable;
+
+    invoke-direct {v5}, Landroid/graphics/drawable/GradientDrawable;-><init>()V
 
     .line 108
-    invoke-virtual {v7, v0}, Landroid/widget/RelativeLayout;->addView(Landroid/view/View;)V
+    invoke-virtual {v5, v11}, Landroid/graphics/drawable/GradientDrawable;->setShape(I)V
+
+    .line 109
+    const v12, 0x1ffffff
+
+    invoke-virtual {v5, v12}, Landroid/graphics/drawable/GradientDrawable;->setColor(I)V
+
+    .line 110
+    invoke-virtual {v6, v5}, Landroid/widget/ImageView;->setBackground(Landroid/graphics/drawable/Drawable;)V
 
     .line 111
-    new-instance v0, Landroid/widget/LinearLayout;
+    sget-object v5, Landroid/view/ViewOutlineProvider;->BACKGROUND:Landroid/view/ViewOutlineProvider;
 
-    invoke-direct {v0, v1}, Landroid/widget/LinearLayout;-><init>(Landroid/content/Context;)V
+    invoke-virtual {v6, v5}, Landroid/widget/ImageView;->setOutlineProvider(Landroid/view/ViewOutlineProvider;)V
 
     .line 112
-    invoke-virtual {v0, v11}, Landroid/widget/LinearLayout;->setOrientation(I)V
+    invoke-virtual {v6, v11}, Landroid/widget/ImageView;->setClipToOutline(Z)V
 
     .line 113
-    invoke-virtual {v0, v14}, Landroid/widget/LinearLayout;->setGravity(I)V
-
-    .line 114
-    new-instance v5, Landroid/widget/RelativeLayout$LayoutParams;
-
-    invoke-direct {v5, v9, v9}, Landroid/widget/RelativeLayout$LayoutParams;-><init>(II)V
-
-    .line 117
-    const/high16 v6, 0x425c0000    # 55.0f
-
-    invoke-static {v1, v6}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
-
-    move-result v6
-
-    iput v6, v5, Landroid/widget/RelativeLayout$LayoutParams;->topMargin:I
-
-    .line 118
-    invoke-static {v1, v12}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
-
-    move-result v6
-
-    invoke-virtual {v5, v6}, Landroid/widget/RelativeLayout$LayoutParams;->setMarginStart(I)V
-
-    .line 119
-    invoke-virtual {v0, v5}, Landroid/widget/LinearLayout;->setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V
+    invoke-virtual {v0, v6}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;)V
 
     .line 121
+    const/high16 v15, 0x41200000    # 10.0f
+
+    const/high16 v12, 0x40200000    # 2.5f
+
     new-instance v5, Landroid/widget/TextView;
 
     invoke-direct {v5, v1}, Landroid/widget/TextView;-><init>(Landroid/content/Context;)V
@@ -351,15 +336,6 @@
     .line 126
     iput v14, v6, Landroid/widget/LinearLayout$LayoutParams;->gravity:I
 
-    .line 127
-    const/high16 v12, 0x40200000    # 2.5f
-
-    invoke-static {v1, v12}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
-
-    move-result v13
-
-    iput v13, v6, Landroid/widget/LinearLayout$LayoutParams;->topMargin:I
-
     .line 128
     invoke-virtual {v5, v6}, Landroid/widget/TextView;->setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V
 
@@ -376,6 +352,19 @@
 
     .line 132
     invoke-virtual {v5, v11}, Landroid/widget/TextView;->setSingleLine(Z)V
+
+    .line 133
+    sget-object v6, Landroid/text/TextUtils$TruncateAt;->END:Landroid/text/TextUtils$TruncateAt;
+
+    invoke-virtual {v5, v6}, Landroid/widget/TextView;->setEllipsize(Landroid/text/TextUtils$TruncateAt;)V
+
+    const/high16 v6, 0x43400000    # 192.0f
+
+    invoke-static {v1, v6}, Lcom/android/settings/vie/extra/KaoriAccountCard;->dp(Landroid/content/Context;F)I
+
+    move-result v6
+
+    invoke-virtual {v5, v6}, Landroid/widget/TextView;->setMaxWidth(I)V
 
     .line 134
     new-instance v13, Landroid/graphics/drawable/GradientDrawable;
