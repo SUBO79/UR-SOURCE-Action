@@ -365,7 +365,7 @@ class TestUrPipeline(unittest.TestCase):
             self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 7)
             self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 7)
             self.assertEqual(len(mod.JOYOSE_MOD_KEYS), 1)
-            self.assertEqual(len(mod.PROVISION_MOD_KEYS), 1)
+            self.assertEqual(len(mod.PROVISION_MOD_KEYS), 2)
         finally:
             builtins.__import__ = real_import
 
@@ -374,7 +374,8 @@ class TestUrPipeline(unittest.TestCase):
         self.assertEqual(len(cfg["settings"]), 7)
         self.assertEqual(len(cfg["powerkeeper"]), 7)
         self.assertEqual(cfg["joyose"], ["max_fps"])
-        self.assertEqual(len(cfg["provision"]), 1)
+        self.assertEqual(len(cfg["provision"]), 2)
+        self.assertIn("replace_logo_hyperur", cfg["provision"])
 
     def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
         import shutil
@@ -2205,6 +2206,137 @@ class TestUrPipeline(unittest.TestCase):
                 after = {p: p.read_bytes() for p in copied_a15}
                 self.assertEqual(before, after)
                 self.assertFalse(list(s_src.rglob("DualSignal.smali")))
+
+    def test_provision_replace_logo_hyperur_a15_a16_a17(self) -> None:
+        """Verify _handle_replace_logo_provision handles A15 (white), A16 (dark),
+        and A17 (GPU glass main_logo.png + main_logo_udf.png + fallback vectors)
+        idempotently with valid XML output.
+        """
+        import xml.etree.ElementTree as ET
+        from src.core import apk_mods as am
+
+        self.assertIn("replace_logo_hyperur", am.PROVISION_MOD_KEYS)
+        self.assertEqual(am._PROVISION_HANDLERS["replace_logo_hyperur"], "_handle_replace_logo_provision")
+
+        src_png = REPO_ROOT / "bin" / "provision_logo" / "main_logo.png"
+        src_udf = REPO_ROOT / "bin" / "provision_logo" / "main_logo_udf.png"
+        self.assertTrue(src_png.is_file() and src_png.stat().st_size > 1000)
+        self.assertTrue(src_udf.is_file() and src_udf.stat().st_size > 1000)
+
+        # 1. A15 (white new_logo_image) + A16 (dark new_logo_image)
+        for label, orig_fill, expected_fill in (
+            ("A15", "#ffffff", "#FFFFFFFF"),
+            ("A16", "#242424", "#FF242424"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                res = work / "Provision_apk_src" / "resources" / "package_1" / "res"
+                (res / "drawable").mkdir(parents=True)
+                (res / "values").mkdir(parents=True)
+                (res / "layout").mkdir(parents=True)
+
+                (res / "drawable" / "new_logo_image.xml").write_text(
+                    f'<vector android:width="321dp" android:height="46dp" xmlns:android="http://schemas.android.com/apk/res/android">'
+                    f'<path android:fillColor="{orig_fill}" android:pathData="M0,0Z"/></vector>\n',
+                    encoding="utf-8",
+                )
+                (res / "drawable" / "new_logo_image_lite.xml").write_text("<vector/>\n", encoding="utf-8")
+                (res / "drawable" / "logo_image.xml").write_text("<vector/>\n", encoding="utf-8")
+                (res / "values" / "dimens.xml").write_text(
+                    '<resources>'
+                    '<dimen name="startup_logo_width_thirteen">320.0dp</dimen>'
+                    '<dimen name="startup_logo_height_thirteen">45.28dp</dimen>'
+                    '<dimen name="startup_logo_width_thirteen_flip">197.12dp</dimen>'
+                    '<dimen name="startup_logo_height_thirteen_flip">31.32dp</dimen>'
+                    '</resources>\n',
+                    encoding="utf-8",
+                )
+                (res / "layout" / "startup_layout_new.xml").write_text(
+                    '<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">'
+                    '<RelativeLayout android:layout_weight="40.0"/>'
+                    '<RelativeLayout android:layout_weight="40.0"/>'
+                    '<Space android:layout_weight="20.0"/>'
+                    '</LinearLayout>\n',
+                    encoding="utf-8",
+                )
+                (res / "layout" / "complete_layout.xml").write_text(
+                    '<ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android" '
+                    'xmlns:app="http://schemas.android.com/apk/res-auto">'
+                    '<View android:id="@id/space_top" app:layout_constraintHeight_percent="0.4"/>'
+                    '</ConstraintLayout>\n',
+                    encoding="utf-8",
+                )
+
+                am._handle_replace_logo_provision(str(work), None)
+                snap1 = {p: p.read_bytes() for p in res.rglob("*") if p.is_file()}
+                am._handle_replace_logo_provision(str(work), None)
+                snap2 = {p: p.read_bytes() for p in res.rglob("*") if p.is_file()}
+                self.assertEqual(snap1, snap2, f"{label} must be idempotent")
+
+                logo_txt = (res / "drawable" / "new_logo_image.xml").read_text(encoding="utf-8")
+                self.assertIn(f'android:fillColor="{expected_fill}"', logo_txt, label)
+                self.assertIn('android:viewportWidth="1095.0"', logo_txt, label)
+                dim_txt = (res / "values" / "dimens.xml").read_text(encoding="utf-8")
+                self.assertIn(">260.0dp<", dim_txt, label)
+                self.assertIn(">140.0dp<", dim_txt, label)
+                sl_txt = (res / "layout" / "startup_layout_new.xml").read_text(encoding="utf-8")
+                self.assertIn('android:layout_weight="24.0"', sl_txt, label)
+                self.assertIn('android:layout_weight="56.0"', sl_txt, label)
+                cl_txt = (res / "layout" / "complete_layout.xml").read_text(encoding="utf-8")
+                self.assertIn('app:layout_constraintHeight_percent="0.24"', cl_txt, label)
+                for xp in res.rglob("*.xml"):
+                    ET.parse(xp)
+
+        # 2. A17 (main_logo.png + main_logo_udf.png + fallback vectors + sub_screen_layout)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            res = work / "Provision_apk_src" / "resources" / "package_1" / "res"
+            for sub in ("drawable", "drawable-nodpi", "drawable-sw600dp-xhdpi", "values", "layout"):
+                (res / sub).mkdir(parents=True)
+
+            (res / "drawable-nodpi" / "main_logo.png").write_bytes(b"old-logo")
+            (res / "drawable-nodpi" / "main_logo_udf.png").write_bytes(b"old-udf")
+            for rel in (
+                "drawable/provision_os_logo.xml",
+                "drawable/logo_image_end.xml",
+                "drawable-sw600dp-xhdpi/logo_image_end.xml",
+                "drawable/logo_image_startup.xml",
+                "drawable/logo_image.xml",
+                "drawable/ic_sub_image.xml",
+            ):
+                (res / rel).write_text("<vector/>\n", encoding="utf-8")
+            (res / "values" / "dimens.xml").write_text(
+                '<resources>'
+                '<dimen name="congratulation_logo_width">330.0dp</dimen>'
+                '<dimen name="congratulation_logo_height">47.0dp</dimen>'
+                '<dimen name="congratulation_logo_center_offset">-23.5dp</dimen>'
+                '</resources>\n',
+                encoding="utf-8",
+            )
+            (res / "layout" / "sub_screen_layout.xml").write_text(
+                '<ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android">'
+                '<ImageView android:id="@id/logo_image"\n'
+                '           android:layout_width="143.0dp"\n'
+                '           android:layout_height="23.0dp" />'
+                '</ConstraintLayout>\n',
+                encoding="utf-8",
+            )
+
+            am._handle_replace_logo_provision(str(work), None)
+            self.assertEqual((res / "drawable-nodpi" / "main_logo.png").read_bytes(), src_png.read_bytes())
+            self.assertEqual((res / "drawable-nodpi" / "main_logo_udf.png").read_bytes(), src_udf.read_bytes())
+            self.assertIn("#FFFFFFFF", (res / "drawable" / "provision_os_logo.xml").read_text(encoding="utf-8"))
+            self.assertIn("#FFFFFFFF", (res / "drawable" / "logo_image_end.xml").read_text(encoding="utf-8"))
+            self.assertIn("#FF242424", (res / "drawable" / "logo_image_startup.xml").read_text(encoding="utf-8"))
+            dim_txt = (res / "values" / "dimens.xml").read_text(encoding="utf-8")
+            self.assertIn(">265.0dp<", dim_txt)
+            self.assertIn(">246.0dp<", dim_txt)
+            self.assertIn(">-123.0dp<", dim_txt)
+            sub_txt = (res / "layout" / "sub_screen_layout.xml").read_text(encoding="utf-8")
+            self.assertIn('android:layout_width="120.0dp"', sub_txt)
+            self.assertIn('android:layout_height="120.0dp"', sub_txt)
+            for xp in res.rglob("*.xml"):
+                ET.parse(xp)
 
 
 if __name__ == "__main__":

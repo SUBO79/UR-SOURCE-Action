@@ -5819,6 +5819,7 @@ JOYOSE_MOD_KEYS: tuple[str, ...] = (
 
 PROVISION_MOD_KEYS: tuple[str, ...] = (
     "google_services_default",
+    "replace_logo_hyperur",
 )
 
 ALL_APK_MOD_KEYS: tuple[str, ...] = (
@@ -5879,7 +5880,215 @@ _JOYOSE_HANDLERS: dict[str, str] = {
 
 _PROVISION_HANDLERS: dict[str, str] = {
     "google_services_default": "_handle_google_services_default",
+    "replace_logo_hyperur": "_handle_replace_logo_provision",
 }
+
+
+# ---------------------------------------------------------------------------
+# Provision.apk HyperUR logo replacement (A15 / A16 / A17)
+# ---------------------------------------------------------------------------
+
+def _extract_hyperur_logo_path0(logo_xml_path: str) -> str | None:
+    """Extract the primary HyperUR silhouette ``pathData`` from ``xiaomi_os_logo.xml``."""
+    import xml.etree.ElementTree as ET
+
+    if not os.path.isfile(logo_xml_path):
+        return None
+    try:
+        root = ET.parse(logo_xml_path).getroot()
+    except Exception as exc:
+        print(f"[ERROR] Provision logo: không đọc được {logo_xml_path}: {exc}")
+        return None
+    ns = "{http://schemas.android.com/apk/res/android}"
+    for child in root:
+        if child.tag.endswith("path"):
+            pd = child.attrib.get(ns + "pathData")
+            if pd:
+                return pd
+    return None
+
+
+def _build_hyperur_vector_xml(
+    path_data: str,
+    fill_color: str,
+    fill_alpha: str | None = None,
+    size_dp: str = "1095.0dp",
+) -> str:
+    alpha_attr = f'\n        android:fillAlpha="{fill_alpha}"' if fill_alpha else ""
+    return (
+        "<?xml version='1.0' encoding='utf-8' ?>\n"
+        f'<vector android:height="{size_dp}"\n'
+        f'        android:width="{size_dp}"\n'
+        '        android:viewportWidth="1095.0"\n'
+        '        android:viewportHeight="1095.0"\n'
+        '        xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        f'  <path android:fillColor="{fill_color}"{alpha_attr}\n'
+        '        android:fillType="evenOdd"\n'
+        f'        android:pathData="{path_data}" />\n'
+        '</vector>\n'
+    )
+
+
+def _is_white_vector_logo(xml_path: str) -> bool:
+    """Return True when the existing Provision vector logo uses white fill (e.g. A15)."""
+    try:
+        with open(xml_path, "r", encoding="utf-8", errors="ignore") as fh:
+            txt = fh.read()
+    except OSError:
+        return False
+    m = re.search(r'android:fillColor="(#[0-9a-fA-F]{6,8})"', txt)
+    if not m:
+        return False
+    hex_val = m.group(1).lstrip("#").lower()
+    if len(hex_val) == 8:
+        hex_val = hex_val[2:]
+    return hex_val == "ffffff"
+
+
+def _handle_replace_logo_provision(work_dir: str, settings=None) -> None:
+    """Replace Setup Wizard (Provision.apk) OS logos with the HyperUR logo across A15/A16/A17.
+
+    Handles:
+      - A15/A16 vector drawables (``new_logo_image.xml`` auto-detecting white on A15 vs dark on A16,
+        ``drawable-sw600dp-xhdpi/new_logo_image.xml``, ``new_logo_image_lite.xml``, ``logo_image.xml``,
+        ``ic_sub_image.xml``)
+      - A17 GPU liquid-glass shader textures (``drawable-nodpi/main_logo.png`` + ``main_logo_udf.png``)
+        plus fallback/complete/flip/sub-screen vector drawables (``provision_os_logo.xml``,
+        ``logo_image_end.xml``, ``logo_image_startup.xml``, ``logo_image.xml``, ``ic_sub_image.xml``)
+      - Balanced square logo dimensions in ``values/dimens.xml`` and startup/complete/flip/sub-screen layouts
+    """
+    PROVISION_APK_SRC_DIR_NAME = "Provision_apk_src"
+    print("\n[INFO] Đang thay thế logo HyperUR cho Provision.apk...")
+
+    prov_src_dir = os.path.join(work_dir, PROVISION_APK_SRC_DIR_NAME)
+    res_dir = os.path.join(prov_src_dir, "resources", "package_1", "res")
+    if not os.path.isdir(res_dir):
+        print(f"[ERROR] Không tìm thấy thư mục res tại {res_dir}")
+        return
+
+    src_logo_xml = os.path.join(cwd_path, "bin", "logo", "drawable", "xiaomi_os_logo.xml")
+    path0 = _extract_hyperur_logo_path0(src_logo_xml)
+    if not path0:
+        print(f"[ERROR] Không tìm thấy vector pathData trong {src_logo_xml}")
+        return
+
+    replaced_drawables = 0
+
+    # 1. Auto-colored new_logo_image.xml (A15 white vs A16 dark)
+    for rel in (
+        os.path.join("drawable", "new_logo_image.xml"),
+        os.path.join("drawable-sw600dp-xhdpi", "new_logo_image.xml"),
+    ):
+        target = os.path.join(res_dir, rel)
+        if os.path.isfile(target):
+            if _is_white_vector_logo(target):
+                xml_out = _build_hyperur_vector_xml(path0, "#FFFFFFFF")
+            else:
+                xml_out = _build_hyperur_vector_xml(path0, "#FF242424", "0.88")
+            with open(target, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(xml_out)
+            replaced_drawables += 1
+            print(f"[OK] Provision logo: đã thay {rel}")
+
+    # 2. Fixed-tone vector drawables (only replaced if already present in APK)
+    vector_targets: tuple[tuple[str, str, str | None], ...] = (
+        (os.path.join("drawable", "new_logo_image_lite.xml"), "#FF030303", "0.85"),
+        (os.path.join("drawable", "logo_image.xml"), "#FF030303", None),
+        (os.path.join("drawable", "ic_sub_image.xml"), "#FFFFFFFF", None),
+        (os.path.join("drawable", "provision_os_logo.xml"), "#FFFFFFFF", None),
+        (os.path.join("drawable", "logo_image_end.xml"), "#FFFFFFFF", None),
+        (os.path.join("drawable-sw600dp-xhdpi", "logo_image_end.xml"), "#FFFFFFFF", None),
+        (os.path.join("drawable", "logo_image_startup.xml"), "#FF242424", "0.88"),
+        (os.path.join("drawable-sw600dp-xhdpi", "logo_image_startup.xml"), "#FF242424", "0.88"),
+    )
+    for rel, fill_color, fill_alpha in vector_targets:
+        target = os.path.join(res_dir, rel)
+        if os.path.isfile(target):
+            with open(target, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(_build_hyperur_vector_xml(path0, fill_color, fill_alpha))
+            replaced_drawables += 1
+            print(f"[OK] Provision logo: đã thay {rel}")
+
+    # 3. A17 liquid-glass AGSL shader textures (main_logo.png + main_logo_udf.png)
+    prov_asset_dir = os.path.join(cwd_path, "bin", "provision_logo")
+    for png_name in ("main_logo.png", "main_logo_udf.png"):
+        dst_png = os.path.join(res_dir, "drawable-nodpi", png_name)
+        src_png = os.path.join(prov_asset_dir, png_name)
+        if os.path.isfile(dst_png) and os.path.isfile(src_png):
+            shutil.copy2(src_png, dst_png)
+            replaced_drawables += 1
+            print(f"[OK] Provision logo: đã thay drawable-nodpi/{png_name}")
+
+    # 4. Adjust square logo dimensions in values/dimens.xml (only existing keys)
+    dimens_path = os.path.join(res_dir, "values", "dimens.xml")
+    if os.path.isfile(dimens_path):
+        with open(dimens_path, "r", encoding="utf-8") as fh:
+            dimens_txt = fh.read()
+        dimen_updates = {
+            "startup_logo_width_thirteen": "260.0dp",
+            "startup_logo_height_thirteen": "260.0dp",
+            "startup_logo_width_thirteen_flip": "140.0dp",
+            "startup_logo_height_thirteen_flip": "140.0dp",
+            "congratulation_logo_width": "265.0dp",
+            "congratulation_logo_height": "246.0dp",
+            "congratulation_logo_center_offset": "-123.0dp",
+        }
+        updated_dimens = 0
+        for name, val in dimen_updates.items():
+            pat = re.compile(rf'(<dimen\s+name="{re.escape(name)}"[^>]*>)[^<]+(</dimen>)')
+            new_txt, n = pat.subn(rf'\g<1>{val}\g<2>', dimens_txt)
+            if n > 0:
+                dimens_txt = new_txt
+                updated_dimens += n
+        if updated_dimens > 0:
+            with open(dimens_path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(dimens_txt)
+            print(f"[OK] Provision logo: đã cập nhật {updated_dimens} dimens trong values/dimens.xml")
+
+    # 5. Adjust vertical spacing / sub-screen logo size in layouts (idempotent)
+    startup_new = os.path.join(res_dir, "layout", "startup_layout_new.xml")
+    if os.path.isfile(startup_new):
+        with open(startup_new, "r", encoding="utf-8") as fh:
+            txt = fh.read()
+        parts = txt.split('android:layout_weight="40.0"')
+        if len(parts) == 3:
+            txt = parts[0] + 'android:layout_weight="24.0"' + parts[1] + 'android:layout_weight="56.0"' + parts[2]
+            with open(startup_new, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(txt)
+            print("[OK] Provision logo: đã cân lại weight trong layout/startup_layout_new.xml")
+
+    for layout_name in ("startup_layout.xml", "complete_layout.xml", "startup_layout_flip.xml"):
+        lp = os.path.join(res_dir, "layout", layout_name)
+        if os.path.isfile(lp):
+            with open(lp, "r", encoding="utf-8") as fh:
+                txt = fh.read()
+            new_txt, n = re.subn(
+                r'(<(?:Space|View)\s+android:id="@id/space_top"[\s\S]*?app:layout_constraintHeight_percent=")0\.4(")',
+                r'\g<1>0.24\g<2>',
+                txt,
+                count=1,
+            )
+            if n > 0:
+                with open(lp, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_txt)
+                print(f"[OK] Provision logo: đã cân lại space_top trong layout/{layout_name}")
+
+    sub_layout = os.path.join(res_dir, "layout", "sub_screen_layout.xml")
+    if os.path.isfile(sub_layout):
+        with open(sub_layout, "r", encoding="utf-8") as fh:
+            txt = fh.read()
+        new_txt, n = re.subn(
+            r'(<ImageView\s+android:id="@id/logo_image"\s+android:layout_width=")143\.0dp("\s+android:layout_height=")23\.0dp(")',
+            r'\g<1>120.0dp\g<2>120.0dp\g<3>',
+            txt,
+            count=1,
+        )
+        if n > 0:
+            with open(sub_layout, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(new_txt)
+            print("[OK] Provision logo: đã cập nhật kích thước logo trong layout/sub_screen_layout.xml")
+
+    print(f"[OK] Provision logo done: đã thay {replaced_drawables} tài nguyên logo.")
 
 
 # ---------------------------------------------------------------------------
