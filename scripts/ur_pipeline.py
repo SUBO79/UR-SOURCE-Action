@@ -1084,6 +1084,7 @@ def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
             "provision": [],
             "contacts": [],
             "mms": [],
+            "plugin": [],
         }
 
     def _pick(group_flag: str, keys: tuple[str, ...], fallback_flag: str | None = None) -> list[str]:
@@ -1102,6 +1103,7 @@ def load_apk_mod_config(repo_root: Path | None = None) -> dict[str, list[str]]:
         "provision": _pick("enable_provision_mods", apk_mods.PROVISION_MOD_KEYS),
         "contacts": _pick("enable_contacts_mods", apk_mods.CONTACTS_MOD_KEYS),
         "mms": _pick("enable_mms_mods", apk_mods.MMS_MOD_KEYS),
+        "plugin": _pick("enable_plugin_mods", apk_mods.PLUGIN_MOD_KEYS),
     }
 
 

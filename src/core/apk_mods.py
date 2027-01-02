@@ -4716,6 +4716,309 @@ def _handle_dual_signal(work_dir: str, settings) -> None:
         print(f"\n[ERROR] Lỗi khi cài DualSignal: {exc}")
 
 
+def _resolve_cc_header_info_bundle() -> str | None:
+    """Locate ``bin/cc_header_info`` across known project root candidates."""
+    candidates = []
+    if "cwd_path" in globals() and globals().get("cwd_path"):
+        candidates.append(os.path.join(globals()["cwd_path"], "bin", "cc_header_info"))
+    _here = os.path.abspath(__file__)
+    base = os.path.dirname(_here)
+    for _ in range(3):
+        candidates.append(os.path.join(base, "bin", "cc_header_info"))
+        base = os.path.dirname(base)
+    return next((p for p in candidates if os.path.isdir(p)), None)
+
+
+def _find_smali_file(smali_root: str, rel_subpath: str) -> str | None:
+    """Locate ``<rel_subpath>`` inside any ``smali/classes*`` directory."""
+    if not os.path.isdir(smali_root):
+        return None
+    for entry in sorted(os.listdir(smali_root)):
+        cand = os.path.join(smali_root, entry, rel_subpath)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _pick_cc_header_info_dex_dir(smali_root: str) -> str:
+    """Select an isolated or lightly populated dex dir for helper smali files."""
+    existing: list[tuple[int, str]] = []
+    for entry in os.listdir(smali_root):
+        full = os.path.join(smali_root, entry)
+        if not os.path.isdir(full):
+            continue
+        if entry == "classes":
+            existing.append((1, entry))
+        elif entry.startswith("classes") and entry[7:].isdigit():
+            existing.append((int(entry[7:]), entry))
+    if not existing:
+        return os.path.join(smali_root, "classes")
+    existing.sort()
+    max_num, max_name = existing[-1]
+    max_dir = os.path.join(smali_root, max_name)
+    # Reuse the highest dex dir if it's a small extension dex (e.g. classes4 from dual_signal)
+    if max_num >= 4:
+        file_count = sum(len(fs) for _, _, fs in os.walk(max_dir))
+        if file_count < 200:
+            return max_dir
+    return os.path.join(smali_root, f"classes{max_num + 1}")
+
+
+def _handle_cc_header_info(work_dir: str, settings) -> None:
+    """Install Control Center top-left header telemetry & signature into MiuiSystemUI_apk_src.
+
+    Displays customizable signature (``Settings.System.hyperur_cc_header_signature``,
+    defaults to ``HyperUR``) and live device temperature (°C), charging wattage (W),
+    and available RAM (GB), synced with HyperOS Folme open/close animations and vertical
+    expansion translation across Android 15, 16, and 17.
+    Controlled at runtime by ``Settings.System.hyperur_cc_header_info_enabled`` (default 1).
+    Safely skips unsupported older layouts (e.g. Android 14 OS1) without mutating files.
+    """
+    SYSUI_SRC_DIR_NAME = "MiuiSystemUI_apk_src"
+    HELPER_DESC = "Lcom/android/systemui/controlcenter/shade/ControlCenterHeaderInfoHelper;"
+    SHADE_REL = os.path.join("com", "android", "systemui", "controlcenter", "shade")
+
+    print("\n[INFO] Đang cài đặt Control Center Header Info (chữ ký, °C, W, RAM) cho MiuiSystemUI...")
+
+    bundle_root = _resolve_cc_header_info_bundle()
+    if bundle_root is None:
+        print("\n[ERROR] Không tìm thấy thư mục bin/cc_header_info - hủy patch")
+        return
+
+    payload_dir = os.path.join(bundle_root, "smali", SHADE_REL)
+    helper_files = (
+        "ControlCenterHeaderInfoHelper.smali",
+        "ControlCenterHeaderInfoHelper$RefreshRunnable.smali",
+    )
+    if not all(os.path.isfile(os.path.join(payload_dir, fn)) for fn in helper_files):
+        print("\n[ERROR] Thiếu file smali trong bin/cc_header_info - hủy patch")
+        return
+
+    sysui_src_dir = os.path.join(work_dir, SYSUI_SRC_DIR_NAME)
+    smali_root = os.path.join(sysui_src_dir, "smali")
+    if not os.path.isdir(smali_root):
+        print(f"\n[ERROR] Không tìm thấy thư mục source {smali_root}. Hãy chạy export + decompile trước")
+        return
+
+    header_ctrl_path = _find_smali_file(smali_root, os.path.join(SHADE_REL, "ControlCenterHeaderController.smali"))
+    header_view_path = _find_smali_file(smali_root, os.path.join(SHADE_REL, "ControlCenterHeaderView.smali"))
+    expand_cb_path = _find_smali_file(
+        smali_root,
+        os.path.join(SHADE_REL, "ControlCenterHeaderExpandController$controlCenterCallback$1.smali"),
+    )
+    alpha_flow_path = _find_smali_file(
+        smali_root,
+        os.path.join(SHADE_REL, "CombinedHeaderController$start$2$1$1.smali"),
+    )
+
+    if not header_ctrl_path or not header_view_path or not expand_cb_path:
+        print("\n[SKIP] Control Center Header Info không hỗ trợ layout SystemUI bản ROM này (thiếu ControlCenterHeaderController/ExpandController)")
+        return
+
+    # Validate required anchor methods before mutating any files
+    with open(header_ctrl_path, "r", encoding="utf-8") as f:
+        ctrl_src = f.read()
+    with open(header_view_path, "r", encoding="utf-8") as f:
+        view_src = f.read()
+    with open(expand_cb_path, "r", encoding="utf-8") as f:
+        cb_src = f.read()
+    alpha_src = ""
+    if alpha_flow_path:
+        with open(alpha_flow_path, "r", encoding="utf-8") as f:
+            alpha_src = f.read()
+
+    if ".method public final updateConstraint()V" not in ctrl_src or ".method public final onAppearanceChanged(ZZ)V" not in cb_src:
+        print("\n[SKIP] Control Center Header Info không khớp chữ ký phương thức trên bản ROM này")
+        return
+
+    # 1. Stage universal helper smali files into a clean dex dir
+    target_dex_dir = _pick_cc_header_info_dex_dir(smali_root)
+    target_pkg_dir = os.path.join(target_dex_dir, SHADE_REL)
+    os.makedirs(target_pkg_dir, exist_ok=True)
+    for fn in helper_files:
+        shutil.copy2(os.path.join(payload_dir, fn), os.path.join(target_pkg_dir, fn))
+    print(f"[OK] Đã chép {len(helper_files)} file ControlCenterHeaderInfoHelper*.smali -> {os.path.basename(target_dex_dir)}")
+
+    hooks_applied = 0
+
+    # 2. Patch ControlCenterHeaderController.smali (updateConstraint + updateControlViewAlpha)
+    def _patch_method(src: str, method_sig: str, fn) -> tuple[str, int]:
+        m = re.search(
+            r"(\.method[^\n]*" + re.escape(method_sig) + r"\b[\s\S]*?\.end method)",
+            src,
+        )
+        if not m:
+            return src, 0
+        body = m.group(1)
+        new_body, count = fn(body)
+        if count > 0 and new_body != body:
+            return src[:m.start(1)] + new_body + src[m.end(1):], count
+        return src, 0
+
+    ctrl_changed = False
+    if f"{HELPER_DESC}->configureConstraintSet(" not in ctrl_src:
+        def _hook_update_constraint(body: str) -> tuple[str, int]:
+            pat = re.compile(
+                r"(^[ \t]*invoke-virtual \{(v\d+|p\d+), (v\d+|p\d+)\}, "
+                r"Landroidx/constraintlayout/widget/ConstraintSet;->applyTo"
+                r"\(Landroidx/constraintlayout/widget/ConstraintLayout;\)V)",
+                re.MULTILINE,
+            )
+            def _repl(m: re.Match) -> str:
+                cs_reg, cl_reg = m.group(2), m.group(3)
+                return (
+                    f"    invoke-static {{{cl_reg}, {cs_reg}}}, "
+                    f"{HELPER_DESC}->configureConstraintSet"
+                    f"(Landroidx/constraintlayout/widget/ConstraintLayout;"
+                    f"Landroidx/constraintlayout/widget/ConstraintSet;)V\n\n"
+                    f"{m.group(1)}"
+                )
+            return pat.subn(_repl, body)
+
+        ctrl_src, n_cs = _patch_method(ctrl_src, "updateConstraint()V", _hook_update_constraint)
+        if n_cs > 0:
+            ctrl_changed = True
+            hooks_applied += n_cs
+
+    if f"{HELPER_DESC}->syncAlphaFromChild(" not in ctrl_src:
+        def _hook_update_alpha(body: str) -> tuple[str, int]:
+            pat = re.compile(
+                r"(^[ \t]*invoke-virtual \{(v\d+|p\d+), (v\d+|p\d+)\}, "
+                r"Landroid/widget/TextView;->setAlpha\(F\)V)",
+                re.MULTILINE,
+            )
+            def _repl(m: re.Match) -> str:
+                tv_reg, alpha_reg = m.group(2), m.group(3)
+                return (
+                    f"{m.group(1)}\n\n"
+                    f"    invoke-static {{{tv_reg}, {alpha_reg}}}, "
+                    f"{HELPER_DESC}->syncAlphaFromChild(Landroid/view/View;F)V"
+                )
+            return pat.subn(_repl, body)
+
+        ctrl_src, n_al = _patch_method(ctrl_src, "updateControlViewAlpha()V", _hook_update_alpha)
+        if n_al > 0:
+            ctrl_changed = True
+            hooks_applied += n_al
+
+    if ctrl_changed:
+        with open(header_ctrl_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(ctrl_src)
+        print("[OK] Đã hook ControlCenterHeaderController (updateConstraint + updateControlViewAlpha)")
+
+    # 3. Patch ControlCenterHeaderExpandController$controlCenterCallback$1.smali
+    cb_changed = False
+    if f"{HELPER_DESC}->onAppearanceChangedForController(" not in cb_src:
+        def _hook_appearance(body: str) -> tuple[str, int]:
+            pat = re.compile(
+                r"(^[ \t]*check-cast (v\d+|p\d+), "
+                r"Lcom/android/systemui/controlcenter/shade/CombinedHeaderController;)",
+                re.MULTILINE,
+            )
+            def _repl(m: re.Match) -> str:
+                ctrl_reg = m.group(2)
+                return (
+                    f"{m.group(1)}\n\n"
+                    f"    invoke-static {{{ctrl_reg}, p1, p2}}, "
+                    f"{HELPER_DESC}->onAppearanceChangedForController"
+                    f"(Lcom/android/systemui/controlcenter/shade/CombinedHeaderController;ZZ)V"
+                )
+            return pat.subn(_repl, body, count=1)
+
+        cb_src, n_app = _patch_method(cb_src, "onAppearanceChanged(ZZ)V", _hook_appearance)
+        if n_app > 0:
+            cb_changed = True
+            hooks_applied += n_app
+
+    if f"{HELPER_DESC}->syncTranslationYFromChild(" not in cb_src:
+        def _hook_expansion(body: str) -> tuple[str, int]:
+            m_date = re.search(
+                r"iget-object (v\d+|p\d+), \w+, "
+                r"Lcom/android/systemui/controlcenter/shade/CombinedHeaderController;"
+                r"->controlCenterDateView:Lcom/android/systemui/statusbar/views/MiuiClock;",
+                body,
+            )
+            if not m_date:
+                return body, 0
+            date_reg = m_date.group(1)
+            pat = re.compile(
+                r"(^[ \t]*invoke-virtual \{" + re.escape(date_reg) + r", (v\d+|p\d+)\}, "
+                r"Landroid/widget/TextView;->setTranslationY\(F\)V)",
+                re.MULTILINE,
+            )
+            def _repl(m: re.Match) -> str:
+                ty_reg = m.group(2)
+                return (
+                    f"{m.group(1)}\n\n"
+                    f"    invoke-static {{{date_reg}, {ty_reg}}}, "
+                    f"{HELPER_DESC}->syncTranslationYFromChild(Landroid/view/View;F)V"
+                )
+            return pat.subn(_repl, body, count=1)
+
+        cb_src, n_exp = _patch_method(cb_src, "onExpansionChanged(F)V", _hook_expansion)
+        if n_exp > 0:
+            cb_changed = True
+            hooks_applied += n_exp
+
+    if cb_changed:
+        with open(expand_cb_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(cb_src)
+        print("[OK] Đã hook ControlCenterHeaderExpandController$controlCenterCallback$1 (Folme fade + translationY)")
+
+    # 4. Patch CombinedHeaderController$start$2$1$1.smali (optional header alpha ticker hook)
+    if alpha_flow_path and alpha_src and f"{HELPER_DESC}->onHeaderAlpha(" not in alpha_src:
+        pat_hdr = re.compile(
+            r"(iget-object (v\d+|p\d+), \w+, "
+            r"Lcom/android/systemui/controlcenter/shade/CombinedHeaderController;"
+            r"->controlCenterHeaderView:Lcom/android/systemui/controlcenter/shade/ControlCenterHeaderView;"
+            r"(?:[ \t]*\n(?:[ \t]*\.line \d+)?)*"
+            r"[ \t]*invoke-virtual \{\2, (v\d+|p\d+)\}, Landroid/view/ViewGroup;->setAlpha\(F\)V)",
+            re.MULTILINE,
+        )
+        def _repl_hdr(m: re.Match) -> str:
+            hdr_reg, alpha_reg = m.group(2), m.group(3)
+            return (
+                f"{m.group(1)}\n\n"
+                f"    invoke-static {{{hdr_reg}, {alpha_reg}}}, "
+                f"{HELPER_DESC}->onHeaderAlpha(Landroid/view/View;F)V"
+            )
+        new_alpha_src, n_hdr = pat_hdr.subn(_repl_hdr, alpha_src, count=1)
+        if n_hdr > 0:
+            with open(alpha_flow_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new_alpha_src)
+            hooks_applied += n_hdr
+            print("[OK] Đã hook CombinedHeaderController$start$2$1$1 (onHeaderAlpha)")
+
+    # 5. Patch ControlCenterHeaderView.smali (lifecycle attach/detach/visibility)
+    if f"{HELPER_DESC}->onVisibilityChanged(" not in view_src:
+        lifecycle_block = (
+            "\n\n.method protected onAttachedToWindow()V\n"
+            "    .locals 0\n\n"
+            "    invoke-super {p0}, Landroidx/constraintlayout/widget/ConstraintLayout;->onAttachedToWindow()V\n\n"
+            f"    invoke-static {{p0}}, {HELPER_DESC}->onVisibilityChanged(Landroid/view/View;)V\n\n"
+            "    return-void\n"
+            ".end method\n\n"
+            ".method protected onDetachedFromWindow()V\n"
+            "    .locals 0\n\n"
+            f"    invoke-static {{p0}}, {HELPER_DESC}->onDetached(Landroid/view/View;)V\n\n"
+            "    invoke-super {p0}, Landroidx/constraintlayout/widget/ConstraintLayout;->onDetachedFromWindow()V\n\n"
+            "    return-void\n"
+            ".end method\n\n"
+            ".method protected onVisibilityChanged(Landroid/view/View;I)V\n"
+            "    .locals 0\n\n"
+            "    invoke-super {p0, p1, p2}, Landroidx/constraintlayout/widget/ConstraintLayout;->onVisibilityChanged(Landroid/view/View;I)V\n\n"
+            f"    invoke-static {{p0}}, {HELPER_DESC}->onVisibilityChanged(Landroid/view/View;)V\n\n"
+            "    return-void\n"
+            ".end method\n"
+        )
+        with open(header_view_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(view_src.rstrip() + lifecycle_block)
+        hooks_applied += 3
+        print("[OK] Đã hook ControlCenterHeaderView (lifecycle attach/detach/visibility)")
+
+    print(f"[OK] Control Center Header Info hoàn tất (hooks={hooks_applied}).")
+
+
 def _handle_screen_never_timeout(work_dir: str, settings) -> None:
     """Patch KeyguardTimeoutListPreference / KeyguardTimeoutDropDownPreference (oled -> lcd).
 
@@ -5356,6 +5659,7 @@ SYSTEMUI_MOD_KEYS: tuple[str, ...] = (
     "fix_notification_systemui",
     "max_fps",
     "dual_signal",
+    "cc_header_info",
 )
 
 SETTINGS_MOD_KEYS: tuple[str, ...] = (
@@ -5863,6 +6167,12 @@ MMS_MOD_KEYS: tuple[str, ...] = (
     "mms_glass",
 )
 
+PLUGIN_MOD_KEYS: tuple[str, ...] = (
+    "plugin_slider_percent",
+    "plugin_liquid_glass",
+    "plugin_media_blur",
+)
+
 ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "fix_earlier_notification",
     "clock_color_style",
@@ -5870,6 +6180,7 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "fix_notification_systemui",
     "max_fps",
     "dual_signal",
+    "cc_header_info",
     "unlock_smart_fps",
     "replace_logo_hyperur",
     "screen_never_timeout",
@@ -5886,6 +6197,9 @@ ALL_APK_MOD_KEYS: tuple[str, ...] = (
     "google_services_default",
     "contacts_glass",
     "mms_glass",
+    "plugin_slider_percent",
+    "plugin_liquid_glass",
+    "plugin_media_blur",
 )
 
 _SYSTEMUI_HANDLERS: dict[str, str] = {
@@ -5895,6 +6209,7 @@ _SYSTEMUI_HANDLERS: dict[str, str] = {
     "fix_notification_systemui": "_handle_fix_notification_systemui",
     "max_fps": "_handle_max_fps_systemui",
     "dual_signal": "_handle_dual_signal",
+    "cc_header_info": "_handle_cc_header_info",
 }
 
 _SETTINGS_HANDLERS: dict[str, str] = {
@@ -5932,6 +6247,12 @@ _CONTACTS_HANDLERS: dict[str, str] = {
 
 _MMS_HANDLERS: dict[str, str] = {
     "mms_glass": "_handle_mms_glass",
+}
+
+_PLUGIN_HANDLERS: dict[str, str] = {
+    "plugin_slider_percent": "_handle_plugin_slider_percent",
+    "plugin_liquid_glass": "_handle_plugin_liquid_glass",
+    "plugin_media_blur": "_handle_plugin_media_blur",
 }
 
 
@@ -6766,6 +7087,15 @@ def _find_mms_apk(project_dir: str) -> str | None:
     )
 
 
+def _find_systemui_plugin_apk(project_dir: str) -> str | None:
+    """Locate ``MIUISystemUIPlugin.apk`` (default ``product/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk``)."""
+    return _find_product_priv_apk(
+        project_dir,
+        ("app", "MIUISystemUIPlugin", "MIUISystemUIPlugin.apk"),
+        ("MIUISystemUIPlugin.apk", "MiuiSystemUIPlugin.apk"),
+    )
+
+
 def _export_and_decompile_generic_apk(
     project_dir: str,
     apk_name: str,
@@ -6978,6 +7308,34 @@ def recompile_mms_apk(work_dir: str, project_dir: str = None) -> bool:
 
 def restore_recompiled_mms_to_project(project_dir: str, work_dir: str) -> bool:
     return _restore_generic_apk_to_project(project_dir, work_dir, "MiuiMms.apk", _find_mms_apk)
+
+
+def export_and_decompile_systemui_plugin(project_dir: str, work_dir: str = None) -> bool:
+    return _export_and_decompile_generic_apk(
+        project_dir,
+        "MIUISystemUIPlugin.apk",
+        "MIUISystemUIPlugin_apk_src",
+        _find_systemui_plugin_apk,
+        work_dir,
+    )
+
+
+def recompile_systemui_plugin_apk(work_dir: str, project_dir: str = None) -> bool:
+    return _recompile_generic_apk(
+        work_dir,
+        "MIUISystemUIPlugin.apk",
+        "MIUISystemUIPlugin_apk_src",
+        project_dir,
+    )
+
+
+def restore_recompiled_systemui_plugin_to_project(project_dir: str, work_dir: str) -> bool:
+    return _restore_generic_apk_to_project(
+        project_dir,
+        work_dir,
+        "MIUISystemUIPlugin.apk",
+        _find_systemui_plugin_apk,
+    )
 
 
 def _resolve_glass_bundle(bundle_name: str) -> str | None:
@@ -7418,6 +7776,56 @@ def _handle_mms_glass(work_dir: str, settings=None) -> None:
     )
 
 
+def _run_systemui_plugin_patch(work_dir: str, func_name: str, label: str) -> dict:
+    """Invoke a patch function from ``bin/systemui_plugin/patch.py`` on ``MIUISystemUIPlugin_apk_src``."""
+    import importlib.util
+
+    apk_src = Path(work_dir) / "MIUISystemUIPlugin_apk_src"
+    if not apk_src.is_dir():
+        print(f"\n[WARN] Không tìm thấy {apk_src} - bỏ qua {label}")
+        return {"applied": 0, "already": 0, "skipped": 1, "details": []}
+
+    bundle_dir = _resolve_glass_bundle("systemui_plugin")
+    if not bundle_dir:
+        raise FileNotFoundError("Missing bin/systemui_plugin bundle directory")
+
+    patch_py = Path(bundle_dir) / "patch.py"
+    if not patch_py.is_file():
+        raise FileNotFoundError(f"Missing MIUISystemUIPlugin patcher: {patch_py}")
+
+    spec = importlib.util.spec_from_file_location("_hyperur_systemui_plugin_patch", str(patch_py))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load patch module: {patch_py}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    fn = getattr(mod, func_name)
+    print(f"\n[INFO] Đang áp dụng MIUISystemUIPlugin mod: {label}...")
+    summary = fn(apk_src, Path(bundle_dir))
+    for line in summary.get("details", []):
+        print(f"  {line}")
+    print(
+        f"[OK] {label}: applied={summary.get('applied', 0)}, "
+        f"already={summary.get('already', 0)}, skipped={summary.get('skipped', 0)}"
+    )
+    return summary
+
+
+def _handle_plugin_slider_percent(work_dir: str, settings=None) -> dict:
+    """Add brightness/volume slider % in Control Center & Volume Panel (MIUISystemUIPlugin)."""
+    return _run_systemui_plugin_patch(work_dir, "patch_slider_percent", "plugin_slider_percent")
+
+
+def _handle_plugin_liquid_glass(work_dir: str, settings=None) -> dict:
+    """Add Control Center Liquid Glass rim/blend + rounded sliders (MIUISystemUIPlugin)."""
+    return _run_systemui_plugin_patch(work_dir, "patch_liquid_glass", "plugin_liquid_glass")
+
+
+def _handle_plugin_media_blur(work_dir: str, settings=None) -> dict:
+    """Add GPU blurred album art & expanded Media Player UI upgrades (MIUISystemUIPlugin)."""
+    return _run_systemui_plugin_patch(work_dir, "patch_media_blur", "plugin_media_blur")
+
+
 class _ApkSettingsStub:
     def __init__(self, enabled_keys: set[str]) -> None:
         for key in ALL_APK_MOD_KEYS:
@@ -7438,6 +7846,8 @@ def cleanup_apk_staging(source_dir: str | Path) -> None:
         "Provision.apk",
         "MIUIContactsT.apk",
         "MiuiMms.apk",
+        "MIUISystemUIPlugin.apk",
+        "MIUISystemUIPlugin_redivision.apk",
     ):
         p = src / fname
         if p.is_file():
@@ -7453,6 +7863,7 @@ def cleanup_apk_staging(source_dir: str | Path) -> None:
         "Provision_apk_src",
         "MIUIContactsT_apk_src",
         "MiuiMms_apk_src",
+        "MIUISystemUIPlugin_apk_src",
     ):
         d = src / dname
         if d.is_dir():
@@ -7650,6 +8061,32 @@ def run_apk_mods(source_dir: str | Path, group_config: dict[str, list[str]]) -> 
                 if not restore_recompiled_mms_to_project(src_str, src_str):
                     raise RuntimeError("Failed to restore recompiled MiuiMms.apk")
                 applied["mms"] = ran
+                cleanup_apk_staging(src_str)
+
+        # 8. MIUISystemUIPlugin (product/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk)
+        plugin_keys = [k for k in PLUGIN_MOD_KEYS if k in set(group_config.get("plugin", []))]
+        if plugin_keys:
+            if _find_systemui_plugin_apk(src_str) is None:
+                print(
+                    "\n[WARN] Không tìm thấy MIUISystemUIPlugin.apk trong ROM - bỏ qua patch MIUISystemUIPlugin",
+                    flush=True,
+                )
+            else:
+                print(f"\n=== APK Mod: MIUISystemUIPlugin ({', '.join(plugin_keys)}) ===", flush=True)
+                if not export_and_decompile_systemui_plugin(src_str):
+                    raise RuntimeError("Failed to export/decompile MIUISystemUIPlugin.apk")
+                ran = []
+                for key in plugin_keys:
+                    fn = globals().get(_PLUGIN_HANDLERS[key])
+                    if fn is not None:
+                        print(f"--- MIUISystemUIPlugin handler: {key} ---", flush=True)
+                        fn(src_str, settings_stub)
+                        ran.append(key)
+                if not recompile_systemui_plugin_apk(src_str):
+                    raise RuntimeError("Failed to recompile MIUISystemUIPlugin.apk")
+                if not restore_recompiled_systemui_plugin_to_project(src_str, src_str):
+                    raise RuntimeError("Failed to restore recompiled MIUISystemUIPlugin.apk")
+                applied["plugin"] = ran
                 cleanup_apk_staging(src_str)
     finally:
         cleanup_apk_staging(src_str)

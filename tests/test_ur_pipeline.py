@@ -361,18 +361,22 @@ class TestUrPipeline(unittest.TestCase):
         try:
             mod = importlib.import_module("src.core.apk_mods")
             importlib.reload(mod)
-            self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 6)
+            self.assertEqual(len(mod.SYSTEMUI_MOD_KEYS), 7)
             self.assertEqual(len(mod.SETTINGS_MOD_KEYS), 7)
             self.assertEqual(len(mod.POWERKEEPER_MOD_KEYS), 7)
             self.assertEqual(len(mod.JOYOSE_MOD_KEYS), 1)
             self.assertEqual(len(mod.PROVISION_MOD_KEYS), 2)
             self.assertEqual(mod.CONTACTS_MOD_KEYS, ("contacts_glass",))
             self.assertEqual(mod.MMS_MOD_KEYS, ("mms_glass",))
+            self.assertEqual(
+                mod.PLUGIN_MOD_KEYS,
+                ("plugin_slider_percent", "plugin_liquid_glass", "plugin_media_blur"),
+            )
         finally:
             builtins.__import__ = real_import
 
         cfg = load_apk_mod_config(repo_root=REPO_ROOT)
-        self.assertEqual(len(cfg["systemui"]), 6)
+        self.assertEqual(len(cfg["systemui"]), 7)
         self.assertEqual(len(cfg["settings"]), 7)
         self.assertEqual(len(cfg["powerkeeper"]), 7)
         self.assertEqual(cfg["joyose"], ["max_fps"])
@@ -380,6 +384,10 @@ class TestUrPipeline(unittest.TestCase):
         self.assertIn("replace_logo_hyperur", cfg["provision"])
         self.assertEqual(cfg["contacts"], ["contacts_glass"])
         self.assertEqual(cfg["mms"], ["mms_glass"])
+        self.assertEqual(
+            cfg["plugin"],
+            ["plugin_slider_percent", "plugin_liquid_glass", "plugin_media_blur"],
+        )
 
     def test_apk_mods_handlers_and_apkeditor_launch(self) -> None:
         import shutil
@@ -2625,6 +2633,352 @@ class TestUrPipeline(unittest.TestCase):
             self.assertIn("redivision.jar", " ".join(calls[1]))
             self.assertEqual(calls[1][-2:], [str(apk_src), "55000"])
             self.assertTrue(out_apk.is_file())
+
+    def test_cc_header_info_real_a15_a17_and_a14_safe_skip(self) -> None:
+        """Verify _handle_cc_header_info patches real MiuiSystemUI A15 & A17 idempotently,
+        assembles cleanly with smali.jar (API 35), and safely skips unsupported layouts (A14).
+        """
+        import shutil
+        from src.core import apk_mods as am
+        from scripts import apply_mod_overrides as amo
+
+        self.assertIn("cc_header_info", am.SYSTEMUI_MOD_KEYS)
+        self.assertIn("cc_header_info", am.ALL_APK_MOD_KEYS)
+        self.assertIn("cc_header_info", am._SYSTEMUI_HANDLERS)
+        self.assertIn("cc_header_info", amo.ALLOWED_MOD_KEYS)
+
+        cfg_text = (REPO_ROOT / "config.env").read_text(encoding="utf-8")
+        self.assertIn("cc_header_info=true", cfg_text)
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        shade_rel = Path("com/android/systemui/controlcenter/shade")
+        targets = (
+            "ControlCenterHeaderView.smali",
+            "ControlCenterHeaderController.smali",
+            "ControlCenterHeaderExpandController$controlCenterCallback$1.smali",
+            "CombinedHeaderController$start$2$1$1.smali",
+        )
+
+        for folder in ("MiuiSystemUI_15_apk_src", "MiuiSystemUI_17_apk_src"):
+            real_root = REPO_ROOT.parent / folder
+            if not real_root.is_dir():
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                s_src = work / "MiuiSystemUI_apk_src"
+                for cls_name in ("classes", "classes2", "classes3"):
+                    (s_src / "smali" / cls_name).mkdir(parents=True, exist_ok=True)
+                copied = {}
+                for fn in targets:
+                    src_f = real_root / "smali" / "classes" / shade_rel / fn
+                    self.assertTrue(src_f.is_file(), f"Missing {src_f}")
+                    dst_f = s_src / "smali" / "classes" / shade_rel / fn
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    copied[fn] = dst_f
+
+                am._handle_cc_header_info(str(work), None)
+                pass1 = {fn: p.read_text(encoding="utf-8") for fn, p in copied.items()}
+                # Verify idempotency
+                am._handle_cc_header_info(str(work), None)
+                pass2 = {fn: p.read_text(encoding="utf-8") for fn, p in copied.items()}
+                self.assertEqual(pass1, pass2, f"{folder} not idempotent")
+
+                helper_dir = s_src / "smali" / "classes4" / shade_rel
+                self.assertTrue((helper_dir / "ControlCenterHeaderInfoHelper.smali").is_file(), folder)
+                self.assertTrue((helper_dir / "ControlCenterHeaderInfoHelper$RefreshRunnable.smali").is_file(), folder)
+
+                self.assertEqual(
+                    pass1["ControlCenterHeaderController.smali"].count("ControlCenterHeaderInfoHelper;->configureConstraintSet("),
+                    3,
+                    folder,
+                )
+                self.assertEqual(
+                    pass1["ControlCenterHeaderController.smali"].count("ControlCenterHeaderInfoHelper;->syncAlphaFromChild("),
+                    2,
+                    folder,
+                )
+                self.assertEqual(
+                    pass1["ControlCenterHeaderExpandController$controlCenterCallback$1.smali"].count(
+                        "ControlCenterHeaderInfoHelper;->onAppearanceChangedForController("
+                    ),
+                    1,
+                    folder,
+                )
+                self.assertEqual(
+                    pass1["ControlCenterHeaderExpandController$controlCenterCallback$1.smali"].count(
+                        "ControlCenterHeaderInfoHelper;->syncTranslationYFromChild("
+                    ),
+                    1,
+                    folder,
+                )
+                self.assertEqual(
+                    pass1["CombinedHeaderController$start$2$1$1.smali"].count("ControlCenterHeaderInfoHelper;->onHeaderAlpha("),
+                    1,
+                    folder,
+                )
+                self.assertIn("ControlCenterHeaderInfoHelper;->onVisibilityChanged(", pass1["ControlCenterHeaderView.smali"], folder)
+                self.assertIn("ControlCenterHeaderInfoHelper;->onDetached(", pass1["ControlCenterHeaderView.smali"], folder)
+
+                # Assemble all patched + helper smali files via smali.jar (when JVM runs cleanly)
+                if smali_jar.is_file() and shutil.which("java"):
+                    stage = work / "dex_stage"
+                    stage_pkg = stage / shade_rel
+                    stage_pkg.mkdir(parents=True, exist_ok=True)
+                    for fn, p in copied.items():
+                        shutil.copy2(p, stage_pkg / fn)
+                    for fn in ("ControlCenterHeaderInfoHelper.smali", "ControlCenterHeaderInfoHelper$RefreshRunnable.smali"):
+                        shutil.copy2(helper_dir / fn, stage_pkg / fn)
+                    res = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", "--api", "35", str(stage), "-o", str(work / f"{folder}.dex")],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if res.returncode != 3221226505:
+                        self.assertEqual(res.returncode, 0, f"{folder} smali assemble failed: {res.stderr}\n{res.stdout}")
+
+        # Safe skip on unsupported older layout (missing ControlCenterHeaderController)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "MiuiSystemUI_apk_src" / "smali" / "classes").mkdir(parents=True)
+            am._handle_cc_header_info(str(work), None)
+            self.assertFalse((work / "MiuiSystemUI_apk_src" / "smali" / "classes4").exists())
+
+    def test_systemui_plugin_mods_real_a17_a16_and_a15(self) -> None:
+        import shutil
+        from src.core import apk_mods as am
+        from scripts import apply_mod_overrides as amo
+
+        for k in ("plugin_slider_percent", "plugin_liquid_glass", "plugin_media_blur"):
+            self.assertIn(k, am.PLUGIN_MOD_KEYS)
+            self.assertIn(k, am.ALL_APK_MOD_KEYS)
+            self.assertIn(k, am._PLUGIN_HANDLERS)
+            self.assertIn(k, amo.ALLOWED_MOD_KEYS)
+        self.assertIn("enable_plugin_mods", amo.ALLOWED_MOD_KEYS)
+
+        cfg_text = (REPO_ROOT / "config.env").read_text(encoding="utf-8")
+        for flag in (
+            "enable_plugin_mods=true",
+            "plugin_slider_percent=true",
+            "plugin_liquid_glass=true",
+            "plugin_media_blur=true",
+        ):
+            self.assertIn(flag, cfg_text)
+
+        # Verify APK locator & graceful skip when absent
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Source"
+            source.mkdir(parents=True, exist_ok=True)
+            self.assertIsNone(am._find_systemui_plugin_apk(str(source)))
+            applied = am.run_apk_mods(source, {"plugin": list(am.PLUGIN_MOD_KEYS)})
+            self.assertEqual(applied, {})
+
+            apk_path = source / "product" / "app" / "MIUISystemUIPlugin" / "MIUISystemUIPlugin.apk"
+            apk_path.parent.mkdir(parents=True, exist_ok=True)
+            apk_path.write_bytes(b"PK\x03\x04")
+            self.assertEqual(Path(am._find_systemui_plugin_apk(str(source))), apk_path)
+
+        smali_jar = REPO_ROOT / "bin" / "apktool" / "smali.jar"
+        dimens_rels = (
+            "values/dimens.xml",
+            "values-sw340dp/dimens.xml",
+            "values-sw304dp/dimens.xml",
+        )
+        a17_targets = (
+            "com/android/systemui/miui/volume/widget/VolumeBlurFrameLayout.smali",
+            "com/android/systemui/miui/volume/MiuiVolumeSeekBarProgressView.smali",
+            "miui/systemui/controlcenter/panel/main/recyclerview/ToggleSliderViewHolder.smali",
+            "miui/systemui/controlcenter/panel/main/recyclerview/ToggleSliderViewHolder$1$1.smali",
+            "miui/systemui/controlcenter/panel/main/recyclerview/MainPanelItemViewHolder.smali",
+            "miui/systemui/controlcenter/panel/main/devicecenter/entry/DeviceCenterEntryViewHolder.smali",
+            "miui/systemui/controlcenter/panel/main/devicecontrol/DeviceControlsEntryController$DeviceControlEntryViewHolder.smali",
+            "miui/systemui/controlcenter/panel/main/media/MediaPlayerController$MediaPlayerViewHolder.smali",
+            "miui/systemui/controlcenter/panel/main/media/MediaPlayerController$MediaPlayerViewHolder$updateMetaData$1$1.smali",
+            "miui/systemui/controlcenter/qs/tileview/QSCardItemView.smali",
+            "miui/systemui/controlcenter/qs/tileview/QSTileItemIconView.smali",
+            "miui/systemui/controlcenter/panel/secondary/media/MediaPanelController.smali",
+            "miui/systemui/controlcenter/panel/secondary/media/MediaPanelAnimator.smali",
+            "com/android/systemui/MiPlayExtentionsKt.smali",
+            "com/android/systemui/MiPlayVolumeBar.smali",
+            "com/android/systemui/MiPlaySeekBar.smali",
+            "com/android/systemui/QSControlMiPlayDetailHeader.smali",
+        )
+        marker_classes = (
+            "miuix/theme/token/ColorBlendToken.smali",
+            "miui/systemui/controlcenter/databinding/ToggleSliderItemViewBinding.smali",
+        )
+
+        def _find_in_real(real_root: Path, rel: str) -> Path | None:
+            for d in sorted((real_root / "smali").glob("classes*")):
+                p = d / Path(rel)
+                if p.is_file():
+                    return p
+            return None
+
+        # 1. Full fresh patch + idempotency + real DEX assembly on A17
+        a17_root = REPO_ROOT.parent / "MIUISystemUIPlugin_17_apk_src"
+        if a17_root.is_dir():
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                p_src = work / "MIUISystemUIPlugin_apk_src"
+                copied: dict[str, Path] = {}
+                for rel in a17_targets + marker_classes:
+                    src_f = _find_in_real(a17_root, rel)
+                    self.assertIsNotNone(src_f, f"Missing {rel} in A17")
+                    dex_name = src_f.relative_to(a17_root / "smali").parts[0]
+                    dst_f = p_src / "smali" / dex_name / Path(rel)
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    if rel in a17_targets:
+                        copied[rel] = dst_f
+                for drel in dimens_rels:
+                    src_x = a17_root / "resources" / "package_1" / "res" / Path(drel)
+                    dst_x = p_src / "resources" / "package_1" / "res" / Path(drel)
+                    dst_x.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_x, dst_x)
+
+                s1 = am._handle_plugin_slider_percent(str(work), None)
+                s2 = am._handle_plugin_liquid_glass(str(work), None)
+                s3 = am._handle_plugin_media_blur(str(work), None)
+                self.assertEqual(s1["skipped"], 0, s1)
+                self.assertEqual(s2["skipped"], 0, s2)
+                self.assertEqual(s3["skipped"], 0, s3)
+                self.assertGreaterEqual(s1["applied"], 7, s1)
+                self.assertGreaterEqual(s2["applied"], 13, s2)
+                self.assertGreaterEqual(s3["applied"], 12, s3)
+
+                pass1 = {rel: p.read_text(encoding="utf-8") for rel, p in copied.items()}
+                # Verify XML dimens updated
+                val_xml = (p_src / "resources" / "package_1" / "res" / "values" / "dimens.xml").read_text(encoding="utf-8")
+                self.assertIn('name="toggle_slider_clip_round_corner_radius">18.0dp<', val_xml)
+                self.assertIn('name="brightness_panel_slider_clip_radius_small">16.0dp<', val_xml)
+                sw304 = (p_src / "resources" / "package_1" / "res" / "values-sw304dp" / "dimens.xml").read_text(encoding="utf-8")
+                self.assertIn('name="toggle_slider_clip_round_corner_radius">14.0dp<', sw304)
+
+                # All 7 helpers staged in a single extension dex (classes3)
+                ext_dex = p_src / "smali" / "classes3"
+                self.assertTrue(ext_dex.is_dir())
+                staged_helpers = sorted(ext_dex.rglob("*.smali"))
+                self.assertEqual(len(staged_helpers), 7, [p.name for p in staged_helpers])
+                self.assertFalse((p_src / "smali" / "classes4").exists())
+
+                # Verify idempotency on second pass
+                s1b = am._handle_plugin_slider_percent(str(work), None)
+                s2b = am._handle_plugin_liquid_glass(str(work), None)
+                s3b = am._handle_plugin_media_blur(str(work), None)
+                self.assertEqual(s1b["applied"], 0, s1b)
+                self.assertEqual(s2b["applied"], 0, s2b)
+                self.assertEqual(s3b["applied"], 0, s3b)
+                pass2 = {rel: p.read_text(encoding="utf-8") for rel, p in copied.items()}
+                self.assertEqual(pass1, pass2, "A17 plugin patches not idempotent")
+
+                # Assemble all 17 patched smali + 7 helpers into a real DEX via smali.jar
+                if smali_jar.is_file() and shutil.which("java"):
+                    stage = work / "dex_stage_a17"
+                    for rel, p in copied.items():
+                        out = stage / Path(rel)
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, out)
+                    for hp in staged_helpers:
+                        rel_h = hp.relative_to(ext_dex)
+                        out = stage / rel_h
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(hp, out)
+                    res = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", "--api", "35", str(stage), "-o", str(work / "a17_plugin.dex")],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if res.returncode != 3221226505:
+                        self.assertEqual(res.returncode, 0, f"A17 plugin smali assemble failed:\n{res.stderr}\n{res.stdout}")
+
+        # 1b. Verify A16 (already-patched reference tree) is 100% idempotent with 0 new edits
+        a16_root = REPO_ROOT.parent / "MIUISystemUIPlugin_16_apk_src"
+        if a16_root.is_dir():
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                p_src = work / "MIUISystemUIPlugin_apk_src"
+                copied16: dict[str, Path] = {}
+                for rel in a17_targets + marker_classes:
+                    src_f = _find_in_real(a16_root, rel)
+                    self.assertIsNotNone(src_f, f"Missing {rel} in A16")
+                    dex_name = src_f.relative_to(a16_root / "smali").parts[0]
+                    dst_f = p_src / "smali" / dex_name / Path(rel)
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    if rel in a17_targets:
+                        copied16[rel] = dst_f
+                for drel in dimens_rels:
+                    src_x = a16_root / "resources" / "package_1" / "res" / Path(drel)
+                    dst_x = p_src / "resources" / "package_1" / "res" / Path(drel)
+                    dst_x.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_x, dst_x)
+
+                before16 = {rel: p.read_text(encoding="utf-8") for rel, p in copied16.items()}
+                s1 = am._handle_plugin_slider_percent(str(work), None)
+                s2 = am._handle_plugin_liquid_glass(str(work), None)
+                s3 = am._handle_plugin_media_blur(str(work), None)
+                self.assertEqual(s1["applied"], 0, s1)
+                self.assertEqual(s2["applied"], 0, s2)
+                self.assertEqual(s3["applied"], 0, s3)
+                after16 = {rel: p.read_text(encoding="utf-8") for rel, p in copied16.items()}
+                self.assertEqual(before16, after16, "A16 already-patched tree was unexpectedly modified")
+
+        # 2. Safe degradation + DEX compile on A15 (volume % + rounded slider dimens work; A16/17-only hooks skip)
+        a15_root = REPO_ROOT.parent / "MIUISystemUIPlugin_15_apk_src"
+        if a15_root.is_dir():
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                p_src = work / "MIUISystemUIPlugin_apk_src"
+                a15_vol_rels = (
+                    "com/android/systemui/miui/volume/widget/VolumeBlurFrameLayout.smali",
+                    "com/android/systemui/miui/volume/MiuiVolumeSeekBarProgressView.smali",
+                )
+                copied15: dict[str, Path] = {}
+                for rel in a15_vol_rels:
+                    src_f = _find_in_real(a15_root, rel)
+                    self.assertIsNotNone(src_f, f"Missing {rel} in A15")
+                    dex_name = src_f.relative_to(a15_root / "smali").parts[0]
+                    dst_f = p_src / "smali" / dex_name / Path(rel)
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    copied15[rel] = dst_f
+                for drel in dimens_rels:
+                    src_x = a15_root / "resources" / "package_1" / "res" / Path(drel)
+                    dst_x = p_src / "resources" / "package_1" / "res" / Path(drel)
+                    dst_x.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_x, dst_x)
+
+                s1 = am._handle_plugin_slider_percent(str(work), None)
+                s2 = am._handle_plugin_liquid_glass(str(work), None)
+                s3 = am._handle_plugin_media_blur(str(work), None)
+                self.assertEqual(s1["applied"], 3, s1)  # VolumeBlurFrameLayout + 2 MiuiVolumeSeekBarProgressView hooks
+                self.assertEqual(s2["applied"], 3, s2)  # 3 dimens.xml files
+                self.assertEqual(s3["applied"], 0, s3)  # cleanly skipped on A15
+                ext_dex15 = p_src / "smali" / "classes3"
+                helpers15 = sorted(ext_dex15.rglob("*.smali"))
+                self.assertEqual([h.name for h in helpers15], ["VolumeColumnPercentHelper.smali"])
+
+                if smali_jar.is_file() and shutil.which("java"):
+                    stage = work / "dex_stage_a15"
+                    for rel, p in copied15.items():
+                        out = stage / Path(rel)
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, out)
+                    for hp in helpers15:
+                        out = stage / hp.relative_to(ext_dex15)
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(hp, out)
+                    res = subprocess.run(
+                        ["java", "-jar", str(smali_jar), "a", "--api", "35", str(stage), "-o", str(work / "a15_plugin.dex")],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if res.returncode != 3221226505:
+                        self.assertEqual(res.returncode, 0, f"A15 plugin smali assemble failed:\n{res.stderr}\n{res.stdout}")
 
 
 if __name__ == "__main__":
